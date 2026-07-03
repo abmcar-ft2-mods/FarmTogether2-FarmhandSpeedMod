@@ -1,0 +1,44 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- BepInEx.PluginInfoProps reads these BepInExPlugin* props and source-generates -->
+    <!-- the static MyPluginInfo class (PLUGIN_GUID / PLUGIN_NAME / PLUGIN_VERSION).    -->
+    <AssemblyName>FarmTogether2.FarmhandSpeedMod</AssemblyName>
+    <Product>FarmTogether2.FarmhandSpeedMod</Product>
+    <Version>1.0.0</Version>
+    <BepInExPluginGuid>com.abmcar.farmtogether2.farmhandspeedmod</BepInExPluginGuid>
+    <BepInExPluginName>FarmTogether2.FarmhandSpeedMod</BepInExPluginName>
+    <BepInExPluginVersion>$(Version)</BepInExPluginVersion>
+
+    <TargetFramework>net6.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>annotations</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RestoreAdditionalProjectSources>https://api.nuget.org/v3/index.json;https://nuget.bepinex.dev/v3/index.json</RestoreAdditionalProjectSources>
+
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <DebugType>portable</DebugType>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="BepInEx.Unity.IL2CPP" Version="6.0.0-be.755" />
+    <PackageReference Include="BepInEx.PluginInfoProps" Version="2.1.0" PrivateAssets="all" />
+  </ItemGroup>
+
+  <!-- Game interop assemblies, generated into <game>/BepInEx/interop on the game's    -->
+  <!-- first BepInEx launch. $(BepInExInteropDir) comes from ../../Directory.Build.props. -->
+  <ItemGroup Condition="Exists('$(BepInExInteropDir)')">
+    <Reference Include="$(BepInExInteropDir)/*.dll">
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <Target Name="RequireInterop" BeforeTargets="ResolveReferences"
+          Condition="!Exists('$(BepInExInteropDir)')">
+    <Error Text="'$(BepInExInteropDir)' not found. FarmhandSpeedMod references Farm Together 2 game types, so install BepInEx and launch Farm Together 2 once to generate interop assemblies before building." />
+  </Target>
+
+</Project>
