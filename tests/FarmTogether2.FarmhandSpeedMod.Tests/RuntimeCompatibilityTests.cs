@@ -6,30 +6,30 @@ namespace FarmTogether2.FarmhandSpeedMod;
 
 public sealed class RuntimeCompatibilityTests
 {
-    private const string CurrentBuildGameAssemblySha256 =
-        "72b6e96a73b931dafaf96f2fbbb29ac5f1c4723916d5baf6d2e01ace1c703309";
+    private const string PreviousBuildGameAssemblySha256 =
+        "b2abb55931959cf78bcda22a606359b3344cd952aba05de69df1fd7cbada6e6b";
 
     [Fact]
-    public void Verified23821227FingerprintsAreAccepted()
+    public void Verified24069957FingerprintsAreAccepted()
     {
         RuntimeCompatibilityResult result = RuntimeCompatibility.VerifyFingerprints(
             RuntimeCompatibility.ExpectedGameAssemblySha256,
             RuntimeCompatibility.ExpectedGlobalMetadataSha256);
 
         Assert.True(result.IsCompatible, result.Message);
-        Assert.Equal("23821227", RuntimeCompatibility.SupportedSteamBuild);
+        Assert.Equal("24069957", RuntimeCompatibility.SupportedSteamBuild);
     }
 
     [Fact]
-    public void Verified24069957GameAssemblyFingerprintIsRejected()
+    public void Previous23821227GameAssemblyFingerprintIsRejected()
     {
         RuntimeCompatibilityResult result = RuntimeCompatibility.VerifyFingerprints(
-            CurrentBuildGameAssemblySha256,
+            PreviousBuildGameAssemblySha256,
             RuntimeCompatibility.ExpectedGlobalMetadataSha256);
 
         Assert.False(result.IsCompatible);
         Assert.Contains("GameAssembly.dll", result.Message, StringComparison.Ordinal);
-        Assert.Contains("23821227", result.Message, StringComparison.Ordinal);
+        Assert.Contains("24069957", result.Message, StringComparison.Ordinal);
     }
 
     [Fact]

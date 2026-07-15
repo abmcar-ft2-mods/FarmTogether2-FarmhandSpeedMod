@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.1
+
+- Support Steam build `24069957` after verifying that the required interop API remains unchanged.
+- Update the verified `GameAssembly.dll` fingerprint; keep the optional native RVA patches disabled by default.
+
 ## 1.0.0
 
 - Initial standalone release.

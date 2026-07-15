@@ -5,7 +5,7 @@
     <!-- the static MyPluginInfo class (PLUGIN_GUID / PLUGIN_NAME / PLUGIN_VERSION).    -->
     <AssemblyName>FarmTogether2.FarmhandSpeedMod</AssemblyName>
     <Product>FarmTogether2.FarmhandSpeedMod</Product>
-    <Version>1.0.0</Version>
+    <Version>1.0.1</Version>
     <IsFarmTogether2Plugin>true</IsFarmTogether2Plugin>
     <BepInExPluginGuid>com.abmcar.farmtogether2.farmhandspeedmod</BepInExPluginGuid>
     <BepInExPluginName>FarmTogether2.FarmhandSpeedMod</BepInExPluginName>

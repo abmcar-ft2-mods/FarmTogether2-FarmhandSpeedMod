@@ -260,10 +260,10 @@ if ($plugin -match 'ReconcileNativeIdlePatch\(false, "plugin unload"\)' -or
     throw 'Unload must be owner-gated and independent of unbound config entries.'
 }
 
-if ($compatibility -notmatch 'SupportedSteamBuild = "23821227"' -or
-    $compatibility -notmatch 'b2abb55931959cf78bcda22a606359b3344cd952aba05de69df1fd7cbada6e6b' -or
+if ($compatibility -notmatch 'SupportedSteamBuild = "24069957"' -or
+    $compatibility -notmatch '72b6e96a73b931dafaf96f2fbbb29ac5f1c4723916d5baf6d2e01ace1c703309' -or
     $compatibility -notmatch 'b80a90c0681d404cec6f015eae9914c671297912ebf0aad7d8e27c68b7801d2d') {
-    throw 'Missing verified Steam build 23821227 binary fingerprints.'
+    throw 'Missing verified Steam build 24069957 binary fingerprints.'
 }
 
 Write-Output '[farmhandspeed-regression-guards] OK'

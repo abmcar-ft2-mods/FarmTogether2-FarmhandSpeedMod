@@ -1,7 +1,7 @@
-FarmTogether2.FarmhandSpeedMod 1.0.0 安装说明
+FarmTogether2.FarmhandSpeedMod 1.0.1 安装说明
 
 支持版本
-《Farm Together 2》Steam build 23821227。
+《Farm Together 2》Steam build 24069957。
 
 前置环境
 安装 BepInEx Unity IL2CPP Windows x64 6.0.0-be.755+3fab71a：
@@ -37,7 +37,7 @@ Hosted 编译不会验证 RVA 是否对应本机 GameAssembly.dll。
 
 版本检查
 插件会在任何 Harmony 或 RVA 修改前核对 GameAssembly.dll 和 global-metadata.dat 的 SHA-256。
-指纹不匹配时插件保持停用；Steam build 24069957 不受支持。
+指纹不匹配时插件保持停用。
 
 卸载
 删除以下目录：
