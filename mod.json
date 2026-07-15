@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "com.abmcar.farmtogether2.farmhandspeedmod",
+  "displayName": "FarmTogether2.FarmhandSpeedMod",
+  "assemblyName": "FarmTogether2.FarmhandSpeedMod",
+  "version": "1.0.0",
+  "project": "src/FarmTogether2.FarmhandSpeedMod/FarmTogether2.FarmhandSpeedMod.csproj",
+  "testProjects": [
+    "tests/FarmTogether2.FarmhandSpeedMod.Tests/FarmTogether2.FarmhandSpeedMod.Tests.csproj"
+  ],
+  "guardScripts": [
+    "tests/RegressionGuards.ps1"
+  ],
+  "installReadme": "packaging/README_安装说明.txt",
+  "supportedSteamBuild": "23821227"
+}

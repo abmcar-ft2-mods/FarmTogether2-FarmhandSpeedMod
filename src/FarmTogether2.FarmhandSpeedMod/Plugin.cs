@@ -1,9 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Globalization;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading;
 using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
@@ -27,10 +27,10 @@ using View.Farmhands;                  // FarmhandView, LocalFarmhandView
 //     fields workDuration (0x84, 36864) + workAnimationDuration (0x88, 36865) hold this
 //     tile's durations; we shrink BOTH by the same factor so the animation stays in sync.
 //   * GameGlobals.Game.WorkDuration(..., bool usingVehicle, out float animationDuration)
-//     (3708) — OPTIONAL fallback: shared by farmhands AND the player's manual hand-work
-//     (both pass usingVehicle=false), so enabling it also speeds your own hand-work.
-//   * FarmhandView.get_Speed()                                        (36981, public float) —
-//     walking speed between tiles; clamp to NpcSpeedMax (1.95) in conservative mode.
+//     (3708) — OPTIONAL shared fallback: the patch handles every call with
+//     usingVehicle=false; it does not identify or restrict the caller.
+//   * LocalFarmhandView.UpdateGoingToTile(float speed) —
+//     scales the movement method's speed argument; conservative mode caps it at NpcSpeedMax.
 //   * FarmhandBuilding.get_MaxEnergy()                                (75748, private uint) +
 //     FarmhandBuilding.IncreaseEnergy(uint)                           (75817, public)       —
 //     longer uptime so faster workers don't idle on empty energy sooner.
@@ -38,14 +38,13 @@ using View.Farmhands;                  // FarmhandView, LocalFarmhandView
 //     widen one worker's work area (more tiles per dispatch).
 //   * LocalFarmhandView IdleTime/IdleTime_AfterWork/TeleportDistance  (37038/37037/37036)   —
 //     inlined consts; need RVA float patches (Layer 3, off + needs RVAs).
-//   * FarmhandBuilding.Work(...)                                      (75808, Slot 20)      —
-//     authoritative per-tile commit; hooked ONLY for DebugLog verification.
+//   * FarmData.TryPerformFarmhandWork(FarmTileId, FarmhandBuilding) —
+//     diagnostic-only hook that counts successful return values when DebugLog is enabled.
 //
-// SAFETY: every change is client-side. The only anti-cheat is the player's own
-// WorkSpeedThrottle (>20 works / 5s, Player dump 22511-22516); aggregated fast farmhands
-// trip it, so when RespectAntiCheatCap=false we set Player.SkipWorkThrottle=true (22520) —
-// the exact bypass QoLMod uses. Never touches Steam/VAC. RespectAntiCheatCap=true clamps
-// movement/energy/range to vanilla limits for multiplayer.
+// Player.WorkSpeedThrottle limits rapid work calls. BypassWorkThrottle is an explicit opt-in:
+// when RespectAntiCheatCap=false, shared ownership keeps the process-wide Player.SkipWorkThrottle
+// enabled while any compatible local mod still needs it. Conservative mode disables that ownership
+// and work-tick acceleration, while applying the configured movement, energy, and range caps below.
 // Hotkeys (rebindable): F9 toggle, ']' faster, '[' slower.
 
 namespace FarmTogether2.FarmhandSpeedMod
@@ -53,6 +52,7 @@ namespace FarmTogether2.FarmhandSpeedMod
     [BepInPlugin(MyPluginInfo.PLUGIN_GUID, MyPluginInfo.PLUGIN_NAME, MyPluginInfo.PLUGIN_VERSION)]
     public class Plugin : BasePlugin
     {
+        private static readonly SingleInstanceGuard<Plugin> ActiveInstance = new SingleInstanceGuard<Plugin>();
         internal static new ManualLogSource Log = null!;
 
         // --- General ---
@@ -68,9 +68,9 @@ namespace FarmTogether2.FarmhandSpeedMod
         internal static ConfigEntry<bool> RespectAntiCheatCap = null!;
         internal static ConfigEntry<bool> BypassWorkThrottle = null!;
         // --- Factors ---
-        internal static ConfigEntry<bool> BoostWorkRate = null!;            // THE real throughput lever (server tick)
+        internal static ConfigEntry<bool> BoostWorkRate = null!;            // per-building Tick input multiplier
         internal static ConfigEntry<bool> BoostWorkDuration = null!;        // view-only: keeps animation in sync
-        internal static ConfigEntry<bool> BoostWorkDurationGlobal = null!;  // fallback, also affects player hand-work
+        internal static ConfigEntry<bool> BoostWorkDurationGlobal = null!;  // shared fallback for all non-vehicle calls
         internal static ConfigEntry<bool> BoostMovement = null!;
         internal static ConfigEntry<bool> BoostEnergy = null!;
         internal static ConfigEntry<bool> BoostRange = null!;
@@ -88,9 +88,9 @@ namespace FarmTogether2.FarmhandSpeedMod
 
         // Verified caps (dump/dump.cs). Used only when RespectAntiCheatCap is true (or as floors).
         internal const float NpcSpeedMax = 1.9499999f;         // GameGlobals.Game.NpcSpeedMax (4011)
-        internal const uint  Farmhand_MaxEnergy = 14400u;      // GameGlobals.Game.Farmhand_MaxEnergy (3589)
-        internal const int   Farmhand_MaxRange = 18;           // GameGlobals.Game.Farmhand_MaxRange (3597)
-        internal const int   PermissionsBuilding_MaxRange = 36;// GameGlobals.Game.PermissionsBuilding_MaxRange (3588)
+        internal const uint Farmhand_MaxEnergy = 14400u;      // GameGlobals.Game.Farmhand_MaxEnergy (3589)
+        internal const int Farmhand_MaxRange = 18;           // GameGlobals.Game.Farmhand_MaxRange (3597)
+        internal const int PermissionsBuilding_MaxRange = 36;// GameGlobals.Game.PermissionsBuilding_MaxRange (3588)
         internal const float MinWorkDuration = 0.02f;          // never drive a tile's work time to ~0
 
         // Vanilla const values the RVA idle-cut patch expects to overwrite (dump 37036-37038).
@@ -104,195 +104,708 @@ namespace FarmTogether2.FarmhandSpeedMod
         private const uint PageExecuteReadWrite = 0x40;
 
         private readonly Harmony _harmony = new Harmony(MyPluginInfo.PLUGIN_GUID);
+        private readonly ManagedPatchLifecycle _patchLifecycle = new ManagedPatchLifecycle();
+        private readonly RuntimeFailureLatch _runtimeFailure = new RuntimeFailureLatch();
+        private readonly OwnedComponentRegistration<Plugin, HotkeyBehaviour> _hotkeyRegistration =
+            new OwnedComponentRegistration<Plugin, HotkeyBehaviour>();
+        private readonly object _runtimeStateLock = new object();
+        private bool _ownsSingleton;
+        private bool _managedPatchAttempted;
+        private bool _settingsSubscribed;
+        private bool _runtimeStateReady;
+        private bool _unloading;
+        private bool _hotkeyDisabledForCleanup;
+        private ResolvedHarmonyPatch[]? _resolvedPatches;
+        private NativeFloatPatchSet? _nativeIdlePatchSet;
+        private string? _nativeIdlePatchKey;
 
         // Lazily resolved farmhand work-duration members (property or field on the interop type).
         private static FloatMember? _workDurationMember;
         private static FloatMember? _workAnimDurationMember;
-        private static bool _warnedWorkDuration;
+        private static readonly WorkDurationOwnershipTracker<NativeObjectIdentity> WorkDurationOwnership =
+            new WorkDurationOwnershipTracker<NativeObjectIdentity>();
+        private static int _warnedWorkDuration;
 
         // FarmhandView.lastStateChangeTime (0x70) — backdated to collapse the idle dwell between tiles.
         private static FloatMember? _lastStateChangeMember;
-        private static bool _warnedIdleCut;
+        private static int _warnedIdleCut;
 
         public override void Load()
         {
-            Log = base.Log;
+            ManualLogSource instanceLog = base.Log;
+            SingleInstanceAcquireResult acquisition = ActiveInstance.TryAcquire(this);
+            if (acquisition != SingleInstanceAcquireResult.Acquired)
+            {
+                instanceLog.LogError(
+                    acquisition == SingleInstanceAcquireResult.AlreadyOwnedByCaller
+                        ? "[farmhand] Duplicate Load call on the active plugin instance was ignored."
+                        : "[farmhand] A second plugin instance tried to load while another instance was active; it was ignored.");
+                return;
+            }
 
-            Enabled = Config.Bind("General", "Enabled", true,
-                "Master switch for the farmhand speed boost. Toggled in-game with ToggleKey.");
-            ShowTogglePopup = Config.Bind("General", "ShowTogglePopup", true,
-                "Briefly show an on-screen message when you press a hotkey.");
+            _ownsSingleton = true;
+            _unloading = false;
+            Log = instanceLog;
+            RuntimePatchGate.SetActive(false);
 
-            ToggleKey = Config.Bind("Hotkeys", "ToggleKey", KeyCode.F9,
-                "Turn the farmhand boost on/off while playing.");
-            SpeedUpKey = Config.Bind("Hotkeys", "SpeedUpKey", KeyCode.RightBracket,
-                "Raise the speed multiplier by MultiplierStep (default ']').");
-            SpeedDownKey = Config.Bind("Hotkeys", "SpeedDownKey", KeyCode.LeftBracket,
-                "Lower the speed multiplier by MultiplierStep (default '[').");
-            MultiplierStep = Config.Bind("Hotkeys", "MultiplierStep", 0.5f,
-                "How much each SpeedUp/SpeedDown press changes the multiplier.");
+            try
+            {
+                RuntimeCompatibilityResult compatibility = RuntimeCompatibility.VerifyCurrentGame(
+                    Paths.GameRootPath,
+                    Paths.GameDataPath);
+                if (!compatibility.IsCompatible)
+                {
+                    Log.LogError(
+                        $"[farmhand] Plugin disabled before patching: runtime compatibility check failed: " +
+                        $"{compatibility.Message}. Expected Steam build {RuntimeCompatibility.SupportedSteamBuild}.");
+                    CleanupAfterLoadFailure("runtime compatibility verification failed");
+                    return;
+                }
+                Log.LogInfo($"[farmhand] Runtime compatibility check passed: {compatibility.Message}.");
 
-            SpeedMultiplier = Config.Bind("Speed", "SpeedMultiplier", 4.0f,
-                $"How much faster farmhands work/move. Work durations are divided by this; movement multiplied. " +
-                $"In-game adjustable (clamped {MinMultiplier}..{MaxMultiplier}).");
-            RespectAntiCheatCap = Config.Bind("Speed", "RespectAntiCheatCap", false,
-                "TRUE = conservative multiplayer mode: clamp movement to NpcSpeedMax, energy to MaxEnergy, " +
-                "range to Farmhand_MaxRange, and do NOT bypass the work throttle. FALSE = full effect (solo).");
-            BypassWorkThrottle = Config.Bind("Speed", "BypassWorkThrottle", true,
-                "Set Player.SkipWorkThrottle so many fast farmhands aren't self-limited (>20 works/5s). " +
-                "Only applied when RespectAntiCheatCap is FALSE.");
+                Enabled = Config.Bind("General", "Enabled", true,
+                    "Master switch for the farmhand speed boost. Toggled in-game with ToggleKey.");
+                ShowTogglePopup = Config.Bind("General", "ShowTogglePopup", true,
+                    "Briefly show an on-screen message when you press a hotkey.");
 
-            BoostWorkRate = Config.Bind("Factors", "BoostWorkRate", true,
-                "THE REAL throughput lever: multiply the farmhand BUILDING's server tick rate " +
-                "(FarmhandBuilding.Tick ticksPassed ×mult) so it actually harvests/plants faster. Without this, " +
-                "the other Boost* options only change visuals — real work rate is server-driven. " +
-                "Drains energy faster too (pair with BoostEnergy). Off in conservative mode (would trip the work throttle).");
-            BoostWorkDuration = Config.Bind("Factors", "BoostWorkDuration", true,
-                "VISUAL SYNC: shorten each tile's work animation by hooking FarmhandView.StartWorking " +
-                "(scales workDuration + workAnimationDuration together) so the view keeps up with BoostWorkRate.");
-            BoostWorkDurationGlobal = Config.Bind("Factors", "BoostWorkDurationGlobal", false,
-                "FALLBACK: hook GameGlobals.Game.WorkDuration directly. Works even if the primary path can't " +
-                "resolve the view fields, but ALSO speeds the player's own manual hand-work (shared method).");
-            BoostMovement = Config.Bind("Factors", "BoostMovement", true,
-                "Speed up farmhand walking between tiles (FarmhandView.get_Speed).");
-            BoostEnergy = Config.Bind("Factors", "BoostEnergy", false,
-                "Raise per-farmhand energy ceiling + refill amount so faster workers stay up longer " +
-                "(FarmhandBuilding.get_MaxEnergy + IncreaseEnergy). No effect in conservative mode.");
-            BoostRange = Config.Bind("Factors", "BoostRange", false,
-                "Widen each farmhand's work area so one worker covers more tiles (FarmhandBuilding.get_Range).");
-            MaxWorkRange = Config.Bind("Factors", "MaxWorkRange", 18,
-                $"Target work-area size per dimension when BoostRange is on. Only ever expands, never shrinks. " +
-                $"Clamped 3..{PermissionsBuilding_MaxRange}; in conservative mode capped at {Farmhand_MaxRange}.");
+                ToggleKey = Config.Bind("Hotkeys", "ToggleKey", KeyCode.F9,
+                    "Turn the farmhand boost on/off while playing.");
+                SpeedUpKey = Config.Bind("Hotkeys", "SpeedUpKey", KeyCode.RightBracket,
+                    "Raise the speed multiplier by MultiplierStep (default ']').");
+                SpeedDownKey = Config.Bind("Hotkeys", "SpeedDownKey", KeyCode.LeftBracket,
+                    "Lower the speed multiplier by MultiplierStep (default '[').");
+                MultiplierStep = Config.Bind("Hotkeys", "MultiplierStep", 0.5f,
+                    "How much each SpeedUp/SpeedDown press changes the multiplier.");
 
-            CutIdleTime = Config.Bind("Advanced", "CutIdleTime", true,
-                "Collapse the ~1s idle pause a farmhand takes between tiles (the biggest real-world throughput " +
-                "limiter — without this the per-tile speed boost barely shows). Done reliably via a Harmony patch " +
-                "on LocalFarmhandView.UpdateIdle (backdates the state timer). Off in conservative mode. " +
-                "The RVA fields below are an optional, advanced extra and stay no-op unless you set them.");
-            IdleTimeRva = Config.Bind("Advanced", "IdleTimeRva", "",
-                "GameAssembly.dll RVA (hex, e.g. 0x1A49614) of the inlined LocalFarmhandView.IdleTime float (vanilla 1.0). Empty = skip.");
-            IdleTimeAfterWorkRva = Config.Bind("Advanced", "IdleTimeAfterWorkRva", "",
-                "RVA of the inlined IdleTime_AfterWork float (vanilla 0.1). Empty = skip.");
-            TeleportDistanceRva = Config.Bind("Advanced", "TeleportDistanceRva", "",
-                "RVA of the inlined TeleportDistance float (vanilla 15.0). Empty = skip.");
-            IdleTimeValue = Config.Bind("Advanced", "IdleTimeValue", 0.05f,
-                "Replacement for IdleTime (vanilla 1.0). Lower = farmhand seeks the next tile sooner.");
-            IdleTimeAfterWorkValue = Config.Bind("Advanced", "IdleTimeAfterWorkValue", 0.0f,
-                "Replacement for IdleTime_AfterWork (vanilla 0.1).");
-            TeleportDistanceValue = Config.Bind("Advanced", "TeleportDistanceValue", 3.0f,
-                "Replacement for TeleportDistance (vanilla 15.0). Lower = farmhand teleports to more tiles instead of walking.");
+                SpeedMultiplier = Config.Bind("Speed", "SpeedMultiplier", 4.0f,
+                    $"How much faster farmhands work/move. Work durations are divided by this; movement multiplied. " +
+                    $"In-game adjustable (clamped {MinMultiplier}..{MaxMultiplier}).");
+                RespectAntiCheatCap = Config.Bind("Speed", "RespectAntiCheatCap", false,
+                    "TRUE = stop work-tick/idle/RVA/throttle changes and cap movement, energy, and range. " +
+                    "Work-duration scaling remains controlled by its own settings. FALSE = full configured effect.");
+                BypassWorkThrottle = Config.Bind("Speed", "BypassWorkThrottle", false,
+                    "EXPLICIT GLOBAL OPT-IN: set process-wide Player.SkipWorkThrottle. This can affect every " +
+                    "player in this game process, not only farmhands. Only applied when RespectAntiCheatCap is FALSE.");
 
-            DebugLog = Config.Bind("Debug", "DebugLog", false,
-                "Log patch calls (throttled) + a farmhand work-commit counter so you can verify real throughput. Turn off once happy.");
+                BoostWorkRate = Config.Bind("Factors", "BoostWorkRate", true,
+                    "Multiply ticksPassed for each FarmhandBuilding.Tick call. This advances the building's " +
+                    "tick-based work and energy accounting faster; total throughput still depends on work availability " +
+                    "and throttle policy. Disabled in conservative mode.");
+                BoostWorkDuration = Config.Bind("Factors", "BoostWorkDuration", true,
+                    "VISUAL SYNC: shorten each tile's work animation by hooking FarmhandView.StartWorking " +
+                    "(scales workDuration + workAnimationDuration together) so the view keeps up with BoostWorkRate.");
+                BoostWorkDurationGlobal = Config.Bind("Factors", "BoostWorkDurationGlobal", false,
+                    "FALLBACK: hook GameGlobals.Game.WorkDuration directly. Applies to every call where " +
+                    "usingVehicle=false, so it is not limited to farmhands or the local player.");
+                BoostMovement = Config.Bind("Factors", "BoostMovement", true,
+                    "Scale the speed argument passed to LocalFarmhandView.UpdateGoingToTile.");
+                BoostEnergy = Config.Bind("Factors", "BoostEnergy", false,
+                    "Raise per-farmhand energy ceiling + refill amount so faster workers stay up longer " +
+                    "(FarmhandBuilding.get_MaxEnergy + IncreaseEnergy). Conservative mode does not increase " +
+                    "either value and caps the reported maximum energy.");
+                BoostRange = Config.Bind("Factors", "BoostRange", false,
+                    "Widen each farmhand's work area so one worker covers more tiles (FarmhandBuilding.get_Range).");
+                MaxWorkRange = Config.Bind("Factors", "MaxWorkRange", 18,
+                    $"Target work-area size per dimension when BoostRange is on. Expand toward this target, then " +
+                    $"enforce the active cap: {PermissionsBuilding_MaxRange} normally or {Farmhand_MaxRange} in conservative mode.");
 
-            SpeedMultiplier.Value = ClampMultiplier(SpeedMultiplier.Value);
+                CutIdleTime = Config.Bind("Advanced", "CutIdleTime", true,
+                    "Collapse the ~1s idle pause a farmhand takes between tiles (the biggest real-world throughput " +
+                    "limiter — without this the per-tile speed boost barely shows). Done reliably via a Harmony patch " +
+                    "on LocalFarmhandView.UpdateIdle (backdates the state timer). Off in conservative mode. " +
+                    "The RVA fields below are an optional, advanced extra and stay no-op unless you set them.");
+                IdleTimeRva = Config.Bind("Advanced", "IdleTimeRva", "",
+                    "GameAssembly.dll RVA (hex, e.g. 0x1A49614) of the inlined LocalFarmhandView.IdleTime float (vanilla 1.0). Empty = skip.");
+                IdleTimeAfterWorkRva = Config.Bind("Advanced", "IdleTimeAfterWorkRva", "",
+                    "RVA of the inlined IdleTime_AfterWork float (vanilla 0.1). Empty = skip.");
+                TeleportDistanceRva = Config.Bind("Advanced", "TeleportDistanceRva", "",
+                    "RVA of the inlined TeleportDistance float (vanilla 15.0). Empty = skip.");
+                IdleTimeValue = Config.Bind("Advanced", "IdleTimeValue", 0.05f,
+                    "Replacement for IdleTime (vanilla 1.0). Lower = farmhand seeks the next tile sooner.");
+                IdleTimeAfterWorkValue = Config.Bind("Advanced", "IdleTimeAfterWorkValue", 0.0f,
+                    "Replacement for IdleTime_AfterWork (vanilla 0.1).");
+                TeleportDistanceValue = Config.Bind("Advanced", "TeleportDistanceValue", 3.0f,
+                    "Replacement for TeleportDistance (vanilla 15.0). Lower = farmhand teleports to more tiles instead of walking.");
 
-            Log.LogInfo($"Plugin {MyPluginInfo.PLUGIN_NAME} v{MyPluginInfo.PLUGIN_VERSION} ({MyPluginInfo.PLUGIN_GUID}) is loaded!");
+                DebugLog = Config.Bind("Debug", "DebugLog", false,
+                    "Log throttled patch activity and successful TryPerformFarmhandWork return counts. " +
+                    "The counter is diagnostic evidence, not a standalone throughput measurement.");
 
-            ApplyWorkThrottleBypass();
-            PatchGameplay();
-            ApplyIdleCutPatch();
+                SpeedMultiplier.Value = ClampMultiplier(SpeedMultiplier.Value);
 
-            Log.LogInfo($"Patches applied. Farmhand x{SpeedMultiplier.Value}, " +
-                        $"cap={(RespectAntiCheatCap.Value ? "ON" : "OFF")}, " +
-                        $"work={(BoostWorkDuration.Value ? "view" : "-")}{(BoostWorkDurationGlobal.Value ? "+global" : "")}, " +
-                        $"move={BoostMovement.Value}, energy={BoostEnergy.Value}, range={BoostRange.Value}, " +
-                        $"idleCut={CutIdleTime.Value}, throttleBypass={BypassWorkThrottle.Value}. " +
-                        $"Keys: Toggle={ToggleKey.Value}, Up={SpeedUpKey.Value}, Down={SpeedDownKey.Value}. " +
-                        $"Currently {(Enabled.Value ? "ON" : "OFF")}.");
+                if (!_hotkeyRegistration.BeginCreation(this))
+                    throw new InvalidOperationException("A hotkey component already exists or is being created.");
 
-            AddComponent<HotkeyBehaviour>();
+                try
+                {
+                    HotkeyBehaviour returnedHotkey = AddComponent<HotkeyBehaviour>();
+                    OwnedComponentCompletionResult completion =
+                        _hotkeyRegistration.CompleteCreation(
+                            this,
+                            returnedHotkey,
+                            static (registered, returned) =>
+                                registered.Pointer != IntPtr.Zero &&
+                                registered.Pointer == returned.Pointer);
+                    HotkeyBehaviour? registeredHotkey = _hotkeyRegistration.Current;
+                    if (completion != OwnedComponentCompletionResult.Completed ||
+                        ReferenceEquals(registeredHotkey, null) ||
+                        !_hotkeyDisabledForCleanup)
+                    {
+                        DisableAndDestroyRejectedHotkey(returnedHotkey);
+                        throw new InvalidOperationException(
+                            $"Hotkey component creation was not registered exactly by Awake: {completion}.");
+                    }
+                }
+                catch
+                {
+                    _hotkeyRegistration.CancelCreation(this);
+                    throw;
+                }
+
+                _managedPatchAttempted = true;
+                ManagedPatchResult patchResult = PatchGameplayAtomically();
+                if (!patchResult.Success)
+                {
+                    Log.LogError($"[farmhand] Required Harmony patch set failed; plugin is inactive: {patchResult.Message}");
+                    CleanupAfterLoadFailure("required Harmony patch transaction failed");
+                    return;
+                }
+
+                SubscribeRuntimeSettingChanges();
+                _runtimeStateReady = true;
+                ReconcileRuntimeState("initial load");
+                if (_unloading || !_patchLifecycle.IsReady || !RuntimePatchGate.IsActive)
+                {
+                    CleanupAfterLoadFailure("initial runtime-state reconciliation did not reach an active state");
+                    return;
+                }
+
+                HotkeyBehaviour? activeHotkey = _hotkeyRegistration.Current;
+                if (ReferenceEquals(activeHotkey, null) || activeHotkey == null)
+                    throw new InvalidOperationException("The registered hotkey component disappeared before activation.");
+
+                activeHotkey.enabled = true;
+                _hotkeyDisabledForCleanup = false;
+                Log.LogInfo($"Plugin {MyPluginInfo.PLUGIN_NAME} v{MyPluginInfo.PLUGIN_VERSION} ({MyPluginInfo.PLUGIN_GUID}) is loaded!");
+                Log.LogInfo($"Patches applied. Farmhand x{SpeedMultiplier.Value}, " +
+                            $"cap={(RespectAntiCheatCap.Value ? "ON" : "OFF")}, " +
+                            $"work={(BoostWorkDuration.Value ? "view" : "-")}{(BoostWorkDurationGlobal.Value ? "+global" : "")}, " +
+                            $"move={BoostMovement.Value}, energy={BoostEnergy.Value}, range={BoostRange.Value}, " +
+                            $"idleCut={CutIdleTime.Value}, throttleBypass={BypassWorkThrottle.Value}. " +
+                            $"Keys: Toggle={ToggleKey.Value}, Up={SpeedUpKey.Value}, Down={SpeedDownKey.Value}. " +
+                            $"Currently {(Enabled.Value ? "ON" : "OFF")}.");
+            }
+            catch (Exception error)
+            {
+                Log.LogError($"[farmhand] Load failed; the plugin is being cleaned up: {error}");
+                CleanupAfterLoadFailure($"load threw {error.GetType().Name}");
+            }
+        }
+
+        public override bool Unload()
+        {
+            if (!_ownsSingleton || !ActiveInstance.IsOwner(this))
+                return true;
+
+            CleanupTransactionResult cleanup = CleanupRuntimeState("plugin unload");
+            if (!cleanup.Success)
+            {
+                Log.LogError($"[farmhand] Plugin unload remains incomplete and can be retried: {cleanup.Message}");
+                return false;
+            }
+
+            if (!ActiveInstance.Release(this))
+            {
+                Log.LogError("[farmhand] Runtime cleanup completed, but singleton ownership could not be released.");
+                return false;
+            }
+
+            _ownsSingleton = false;
+            return true;
+        }
+
+        private void CleanupAfterLoadFailure(string reason)
+        {
+            CleanupTransactionResult cleanup = CleanupRuntimeState(reason);
+            if (!cleanup.Success)
+            {
+                Log.LogError($"[farmhand] Load cleanup remains incomplete and can be retried during unload: {cleanup.Message}");
+                return;
+            }
+
+            if (!ActiveInstance.Release(this))
+            {
+                Log.LogError(
+                    "[farmhand] Load cleanup completed, but singleton ownership could not be released; " +
+                    "unload can retry the release.");
+                return;
+            }
+
+            _ownsSingleton = false;
+        }
+
+        private CleanupTransactionResult CleanupRuntimeState(string reason)
+        {
+            lock (_runtimeStateLock)
+            {
+                _runtimeStateReady = false;
+                _unloading = true;
+                RuntimePatchGate.SetActive(false);
+
+                CleanupTransactionResult cleanup = CleanupTransaction.Run(
+                    new CleanupStep("disable hotkey component", DisableHotkeyComponent),
+                    new CleanupStep("unsubscribe runtime settings", UnsubscribeRuntimeSettingChangesForCleanup),
+                    new CleanupStep("reset farmhand tick state", ResetFarmhandTickStateForCleanup),
+                    new CleanupStep("reset work-duration ownership", ResetWorkDurationOwnershipForCleanup),
+                    new CleanupStep("restore native idle patch", RestoreNativeIdlePatchForCleanup),
+                    new CleanupStep("deactivate managed patches", DeactivateManagedPatchesForCleanup),
+                    new CleanupStep("destroy hotkey component", DestroyHotkeyComponent));
+
+                if (cleanup.Success)
+                    _runtimeFailure.Clear();
+                else
+                    _runtimeFailure.Mark($"{reason}: {cleanup.Message}");
+
+                return cleanup;
+            }
+        }
+
+        private CleanupStepResult DisableHotkeyComponent()
+        {
+            HotkeyBehaviour? hotkey = _hotkeyRegistration.Current;
+            if (ReferenceEquals(hotkey, null) || hotkey == null)
+            {
+                if (!ReferenceEquals(hotkey, null) && !_hotkeyRegistration.TryClear(this, hotkey))
+                    return CleanupStepResult.Failed("The destroyed hotkey component was not owned by this plugin instance.");
+
+                _hotkeyDisabledForCleanup = true;
+                return CleanupStepResult.Completed("No live hotkey component remains.");
+            }
+
+            hotkey.enabled = false;
+            _hotkeyDisabledForCleanup = true;
+            return CleanupStepResult.Completed("The hotkey component is disabled.");
+        }
+
+        private CleanupStepResult UnsubscribeRuntimeSettingChangesForCleanup()
+        {
+            if (!_settingsSubscribed)
+                return CleanupStepResult.Completed("Runtime setting handlers are not subscribed.");
+
+            UnsubscribeRuntimeSettingChanges();
+            return CleanupStepResult.Completed("Runtime setting handlers were removed.");
+        }
+
+        private static CleanupStepResult ResetFarmhandTickStateForCleanup()
+        {
+            FarmhandTick_Patch.ResetAccumulator();
+            return CleanupStepResult.Completed("Farmhand tick identity state was cleared.");
+        }
+
+        private static CleanupStepResult ResetWorkDurationOwnershipForCleanup()
+        {
+            ResetWorkDurationOwnership();
+            return CleanupStepResult.Completed("Farmhand work-duration ownership was cleared.");
+        }
+
+        private CleanupStepResult RestoreNativeIdlePatchForCleanup()
+        {
+            NativeFloatPatchResult result = RestoreCurrentNativeIdlePatch();
+            return result.Success && !result.Active && !result.Uncertain
+                ? CleanupStepResult.Completed(result.Message)
+                : CleanupStepResult.Failed(result.Message);
+        }
+
+        private CleanupStepResult DeactivateManagedPatchesForCleanup()
+        {
+            if (!_managedPatchAttempted)
+                return CleanupStepResult.Completed("No managed patch transaction was attempted.");
+
+            ManagedPatchResult result = DeactivateGameplayPatches();
+            if (!result.Success) return CleanupStepResult.Failed(result.Message);
+
+            _managedPatchAttempted = false;
+            return CleanupStepResult.Completed(result.Message);
+        }
+
+        private CleanupStepResult DestroyHotkeyComponent()
+        {
+            HotkeyBehaviour? hotkey = _hotkeyRegistration.Current;
+            if (ReferenceEquals(hotkey, null) || hotkey == null)
+            {
+                if (!ReferenceEquals(hotkey, null) && !_hotkeyRegistration.TryClear(this, hotkey))
+                    return CleanupStepResult.Failed("The destroyed hotkey component was not owned by this plugin instance.");
+
+                _hotkeyDisabledForCleanup = true;
+                return CleanupStepResult.Completed("No live hotkey component remains.");
+            }
+
+            UnityEngine.Object.Destroy(hotkey);
+            if (!_hotkeyDisabledForCleanup)
+            {
+                return CleanupStepResult.Failed(
+                    "Destroy was requested, but disabling the component failed; retain the handle until destruction is observable.");
+            }
+
+            if (!_hotkeyRegistration.TryClear(this, hotkey))
+                return CleanupStepResult.Failed("The destroyed hotkey component was not owned by this plugin instance.");
+
+            return CleanupStepResult.Completed("The disabled hotkey component was scheduled for destruction.");
+        }
+
+        internal static void RegisterHotkeyBehaviour(HotkeyBehaviour component)
+        {
+            if (ReferenceEquals(component, null)) throw new ArgumentNullException(nameof(component));
+
+            Plugin? owner = ActiveInstance.Current;
+            if (ReferenceEquals(owner, null) ||
+                !owner._ownsSingleton ||
+                owner._unloading ||
+                !ActiveInstance.IsOwner(owner))
+            {
+                DisableAndDestroyRejectedHotkey(component);
+                return;
+            }
+
+            OwnedComponentRegistrationResult registration =
+                owner._hotkeyRegistration.TryRegister(owner, component);
+            if (registration != OwnedComponentRegistrationResult.Registered &&
+                registration != OwnedComponentRegistrationResult.AlreadyRegistered)
+            {
+                DisableAndDestroyRejectedHotkey(component);
+                return;
+            }
+
+            try
+            {
+                component.enabled = false;
+                owner._hotkeyDisabledForCleanup = true;
+            }
+            catch
+            {
+                owner._hotkeyDisabledForCleanup = false;
+                throw;
+            }
+        }
+
+        private static void DisableAndDestroyRejectedHotkey(HotkeyBehaviour component)
+        {
+            Exception? disableFailure = null;
+            Exception? destroyFailure = null;
+            try
+            {
+                component.enabled = false;
+            }
+            catch (Exception error)
+            {
+                disableFailure = error;
+            }
+
+            try
+            {
+                UnityEngine.Object.Destroy(component);
+            }
+            catch (Exception error)
+            {
+                destroyFailure = error;
+            }
+
+            if (disableFailure != null && destroyFailure != null)
+                throw new AggregateException("Rejected hotkey component disable and destruction both failed.", disableFailure, destroyFailure);
+            if (disableFailure != null)
+                throw new InvalidOperationException("Rejected hotkey component could not be disabled.", disableFailure);
+            if (destroyFailure != null)
+                throw new InvalidOperationException("Rejected hotkey component could not be destroyed.", destroyFailure);
         }
 
         // ----------------------------------------------------------------------------------
         // Patch wiring
         // ----------------------------------------------------------------------------------
-        private void PatchGameplay()
+        private ManagedPatchResult PatchGameplayAtomically()
         {
-            int patched = 0;
+            RuntimePatchGate.SetActive(false);
 
-            // THE REAL throughput lever: multiply the server-side building tick so it actually works
-            // tiles faster. View hooks below only keep the visuals in sync. Off in conservative mode.
-            if (BoostWorkRate.Value && !RespectAntiCheatCap.Value &&
-                PatchPrefix(typeof(FarmhandBuilding), "Tick", typeof(FarmhandTick_Patch), nameof(FarmhandTick_Patch.Prefix), true)) patched++;
-            else if (!BoostWorkRate.Value) Log.LogInfo("Farmhand work-RATE boost disabled.");
-
-            if (BoostWorkDuration.Value &&
-                PatchPostfix(typeof(FarmhandView), "StartWorking", typeof(StartWorking_Patch), nameof(StartWorking_Patch.Postfix), true)) patched++;
-            else if (!BoostWorkDuration.Value) Log.LogInfo("Farmhand work-duration boost (view) disabled.");
-
-            if (BoostWorkDurationGlobal.Value &&
-                PatchPostfix(typeof(GameGlobals.Game), "WorkDuration", typeof(WorkDurationGlobal_Patch), nameof(WorkDurationGlobal_Patch.Postfix), false)) patched++;
-
-            // Movement boost goes on LocalFarmhandView.UpdateGoingToTile (the ACTUAL per-frame walk step).
-            // RUNTIME-VERIFIED 2026-06-14: FarmhandView.get_Speed is NOT called for farmhand walking
-            // ([move]=0 in testing; [walk] showed vanilla 0.6-1.9), so boosting get_Speed did nothing.
-            // The `speed` arg of UpdateGoingToTile is the real lever.
-            if (BoostMovement.Value &&
-                PatchPrefix(typeof(LocalFarmhandView), "UpdateGoingToTile", typeof(FarmhandWalk_Patch), nameof(FarmhandWalk_Patch.Prefix), true)) patched++;
-            else if (!BoostMovement.Value) Log.LogInfo("Farmhand movement boost disabled.");
-
-            if (BoostEnergy.Value)
+            ResolvedHarmonyPatch[] requiredPatches;
+            try
             {
-                if (PatchPostfix(typeof(FarmhandBuilding), "get_MaxEnergy", typeof(MaxEnergy_Patch), nameof(MaxEnergy_Patch.Postfix), false)) patched++;
-                if (PatchPrefix(typeof(FarmhandBuilding), "IncreaseEnergy", typeof(IncreaseEnergy_Patch), nameof(IncreaseEnergy_Patch.Prefix), false)) patched++;
+                requiredPatches = new[]
+                {
+                    ResolveRequiredPrefix(typeof(FarmhandBuilding), "Tick", typeof(FarmhandTick_Patch), nameof(FarmhandTick_Patch.Prefix)),
+                    ResolveRequiredPrefix(typeof(FarmhandBuilding), "Removed", typeof(FarmhandRemoved_Patch), nameof(FarmhandRemoved_Patch.Prefix)),
+                    ResolveRequiredPostfix(typeof(FarmhandView), "StartWorking", typeof(StartWorking_Patch), nameof(StartWorking_Patch.Postfix)),
+                    ResolveRequiredPostfix(typeof(GameGlobals.Game), "WorkDuration", typeof(WorkDurationGlobal_Patch), nameof(WorkDurationGlobal_Patch.Postfix)),
+                    ResolveRequiredPrefix(typeof(LocalFarmhandView), "UpdateGoingToTile", typeof(FarmhandWalk_Patch), nameof(FarmhandWalk_Patch.Prefix)),
+                    ResolveRequiredPostfix(typeof(FarmhandBuilding), "get_MaxEnergy", typeof(MaxEnergy_Patch), nameof(MaxEnergy_Patch.Postfix)),
+                    ResolveRequiredPrefix(typeof(FarmhandBuilding), "IncreaseEnergy", typeof(IncreaseEnergy_Patch), nameof(IncreaseEnergy_Patch.Prefix)),
+                    ResolveRequiredPostfix(
+                        typeof(FarmhandBuilding),
+                        "get_Range",
+                        typeof(Range_Patch),
+                        nameof(Range_Patch.Postfix),
+                        method => method.IsVirtual),
+                    ResolveRequiredPrefix(typeof(LocalFarmhandView), "UpdateIdle", typeof(CutIdle_Patch), nameof(CutIdle_Patch.Prefix)),
+                    ResolveRequiredPostfix(typeof(FarmData), "TryPerformFarmhandWork", typeof(WorkCommitDiag_Patch), nameof(WorkCommitDiag_Patch.Postfix)),
+                    ResolveRequiredPostfix(typeof(FarmData), "ClearCurrentFarm", typeof(ClearCurrentFarm_Patch), nameof(ClearCurrentFarm_Patch.Postfix)),
+                };
             }
-            else Log.LogInfo("Farmhand energy/uptime boost disabled.");
+            catch (Exception error)
+            {
+                return new ManagedPatchResult(
+                    false,
+                    $"Could not resolve all required target and patch methods before patching: {error}");
+            }
 
-            if (BoostRange.Value &&
-                PatchPostfix(typeof(FarmhandBuilding), "get_Range", typeof(Range_Patch), nameof(Range_Patch.Postfix), false)) patched++;
-            else if (!BoostRange.Value) Log.LogInfo("Farmhand range boost disabled.");
+            _resolvedPatches = requiredPatches;
 
-            if (BypassWorkThrottle.Value &&
-                PatchPostfix(typeof(Player), "CheckWorkThrottle", typeof(WorkThrottle_Patch), nameof(WorkThrottle_Patch.Postfix), false)) patched++;
-
-            // Idle-cut: collapse the ~1s dwell between tiles (the dominant real-world throughput limiter).
-            if (CutIdleTime.Value && !RespectAntiCheatCap.Value &&
-                PatchPrefix(typeof(LocalFarmhandView), "UpdateIdle", typeof(CutIdle_Patch), nameof(CutIdle_Patch.Prefix), false)) patched++;
-            else if (!CutIdleTime.Value) Log.LogInfo("Farmhand idle-cut disabled.");
-
-            // Real per-tile commit path (authoritative): proves throughput, not just animation (discipline ①).
-            if (DebugLog.Value &&
-                PatchPostfix(typeof(FarmData), "TryPerformFarmhandWork", typeof(WorkCommitDiag_Patch), nameof(WorkCommitDiag_Patch.Postfix), false)) patched++;
-
-            Log.LogInfo($"Harmony patches applied: {patched}.");
+            ManagedPatchResult result = _patchLifecycle.Activate(
+                requiredPatches,
+                ApplyResolvedPatch,
+                UnpatchSelfAndVerifyNoOwnedResidue,
+                HasExpectedHarmonyPatch,
+                SetRuntimePatchGateWithVerification,
+                SetWorkThrottleOwnerOrThrow,
+                wantsOwner: false);
+            if (result.Success)
+                Log.LogInfo($"Harmony patch transaction applied all {requiredPatches.Length} required patches.");
+            return result;
         }
 
         // Player.SkipWorkThrottle / WorkSpeedThrottle are public static bools (Player dump 22511/22520).
         // Shared with QoLMod through AppDomain data so one mod cannot lower the global
         // flag while another enabled mod still needs the bypass.
-        internal static void ApplyWorkThrottleBypass()
+        private void SubscribeRuntimeSettingChanges()
         {
-            // SkipWorkThrottle is the GAME's real bypass lever (disasm 0x74CDE0:
-            // SkipWorkThrottle!=0 => CheckWorkThrottle returns TRUE = do-work). It must still
-            // be lowerable when every owner turns off, hence the shared owner map instead of
-            // per-mod blind writes.
-            bool want = BypassWorkThrottle.Value && Enabled.Value && !RespectAntiCheatCap.Value;
-            SharedWorkThrottleBypass.SetOwner(MyPluginInfo.PLUGIN_GUID, want, Log);
+            if (_settingsSubscribed) return;
+
+            _settingsSubscribed = true;
+            try
+            {
+                Enabled.SettingChanged += OnRuntimeSettingChanged;
+                RespectAntiCheatCap.SettingChanged += OnRuntimeSettingChanged;
+                BypassWorkThrottle.SettingChanged += OnRuntimeSettingChanged;
+                CutIdleTime.SettingChanged += OnRuntimeSettingChanged;
+                IdleTimeRva.SettingChanged += OnRuntimeSettingChanged;
+                IdleTimeAfterWorkRva.SettingChanged += OnRuntimeSettingChanged;
+                TeleportDistanceRva.SettingChanged += OnRuntimeSettingChanged;
+                IdleTimeValue.SettingChanged += OnRuntimeSettingChanged;
+                IdleTimeAfterWorkValue.SettingChanged += OnRuntimeSettingChanged;
+                TeleportDistanceValue.SettingChanged += OnRuntimeSettingChanged;
+                SpeedMultiplier.SettingChanged += OnRuntimeSettingChanged;
+                BoostWorkRate.SettingChanged += OnRuntimeSettingChanged;
+            }
+            catch (Exception subscriptionFailure)
+            {
+                try
+                {
+                    RemoveRuntimeSettingHandlers();
+                    _settingsSubscribed = false;
+                }
+                catch (Exception cleanupFailure)
+                {
+                    throw new AggregateException(
+                        "Runtime setting subscription failed and partial handlers could not be removed.",
+                        subscriptionFailure,
+                        cleanupFailure);
+                }
+                throw;
+            }
+        }
+
+        private void UnsubscribeRuntimeSettingChanges()
+        {
+            if (!_settingsSubscribed) return;
+            RemoveRuntimeSettingHandlers();
+            _settingsSubscribed = false;
+        }
+
+        private void RemoveRuntimeSettingHandlers()
+        {
+            Enabled.SettingChanged -= OnRuntimeSettingChanged;
+            RespectAntiCheatCap.SettingChanged -= OnRuntimeSettingChanged;
+            BypassWorkThrottle.SettingChanged -= OnRuntimeSettingChanged;
+            CutIdleTime.SettingChanged -= OnRuntimeSettingChanged;
+            IdleTimeRva.SettingChanged -= OnRuntimeSettingChanged;
+            IdleTimeAfterWorkRva.SettingChanged -= OnRuntimeSettingChanged;
+            TeleportDistanceRva.SettingChanged -= OnRuntimeSettingChanged;
+            IdleTimeValue.SettingChanged -= OnRuntimeSettingChanged;
+            IdleTimeAfterWorkValue.SettingChanged -= OnRuntimeSettingChanged;
+            TeleportDistanceValue.SettingChanged -= OnRuntimeSettingChanged;
+            SpeedMultiplier.SettingChanged -= OnRuntimeSettingChanged;
+            BoostWorkRate.SettingChanged -= OnRuntimeSettingChanged;
+        }
+
+        private void OnRuntimeSettingChanged(object? sender, EventArgs args)
+        {
+            FarmhandTick_Patch.ResetAccumulator();
+            if (_runtimeFailure.NeedsCleanup)
+            {
+                DrainPendingRuntimeCleanup();
+                return;
+            }
+            if (_runtimeStateReady && !_unloading)
+                ReconcileRuntimeState("configuration changed");
+        }
+
+        private void ReconcileRuntimeState(string reason)
+        {
+            lock (_runtimeStateLock)
+            {
+                if (!_runtimeStateReady || _unloading) return;
+
+                if (!_patchLifecycle.IsReady)
+                {
+                    FailClosedRuntimeState("required Harmony patch lifecycle is not ready");
+                    return;
+                }
+
+                bool wantNativePatch = FarmhandRuntimePolicy.ShouldApplyNativeIdlePatch(
+                    Enabled.Value,
+                    CutIdleTime.Value,
+                    RespectAntiCheatCap.Value,
+                    _patchLifecycle.IsReady);
+                NativeFloatPatchResult nativeResult = ReconcileNativeIdlePatch(wantNativePatch, reason);
+                if (!nativeResult.Success)
+                {
+                    FailClosedRuntimeState($"native patch transition failed: {nativeResult.Message}");
+                    return;
+                }
+
+                if (nativeResult.HadExternalDrift)
+                    Log.LogWarning($"[idle] {nativeResult.Message}");
+
+                bool wantOwner = FarmhandRuntimePolicy.ShouldOwnThrottle(
+                    Enabled.Value,
+                    BypassWorkThrottle.Value,
+                    RespectAntiCheatCap.Value,
+                    _patchLifecycle.IsReady);
+                ManagedPatchResult ownerResult = _patchLifecycle.ReconcileOwner(wantOwner, SetWorkThrottleOwnerOrThrow);
+                if (!ownerResult.Success)
+                {
+                    FailClosedRuntimeState($"work-throttle owner synchronization failed: {ownerResult.Message}");
+                }
+            }
+        }
+
+        private void FailClosedRuntimeState(string reason)
+        {
+            SafeLogError($"[farmhand] Runtime failure requires complete cleanup: {reason}");
+            CleanupTransactionResult cleanup = CleanupRuntimeState(reason);
+            if (!cleanup.Success)
+                SafeLogError($"[farmhand] Runtime cleanup remains incomplete and can be retried during unload: {cleanup.Message}");
+        }
+
+        internal static void RequestRuntimeCleanupFromPatch(string source, Exception error)
+        {
+            RuntimePatchGate.SetActive(false);
+            string reason = string.IsNullOrWhiteSpace(source)
+                ? "Harmony callback failed"
+                : source;
+            NoThrowAction.Invoke(() =>
+                reason = $"{reason}: {error.GetType().Name}: {error.Message}");
+
+            Plugin? active = null;
+            NoThrowAction.Invoke(() => active = ActiveInstance.Current);
+            if (active == null)
+            {
+                SafeLogError($"[farmhand] Runtime gate closed, but no active plugin could record cleanup: {reason}");
+                return;
+            }
+
+            active.MarkPendingRuntimeCleanup(reason);
+        }
+
+        private void MarkPendingRuntimeCleanup(string reason)
+        {
+            NoThrowAction.Invoke(() =>
+            {
+                lock (_runtimeStateLock)
+                {
+                    _runtimeStateReady = false;
+                    _runtimeFailure.Mark(reason);
+                }
+            });
+            SafeLogError($"[farmhand] Runtime gate closed; cleanup is pending: {reason}");
+        }
+
+        internal static void TryDrainPendingRuntimeCleanup()
+        {
+            Plugin? active = ActiveInstance.Current;
+            active?.DrainPendingRuntimeCleanup();
+        }
+
+        private void DrainPendingRuntimeCleanup()
+        {
+            if (!_runtimeFailure.NeedsCleanup) return;
+
+            string reason = _runtimeFailure.Reason;
+            CleanupTransactionResult cleanup = CleanupRuntimeState(reason);
+            if (!cleanup.Success)
+                SafeLogError($"[farmhand] Deferred runtime cleanup remains incomplete and can be retried during unload: {cleanup.Message}");
+        }
+
+        private ManagedPatchResult DeactivateGameplayPatches()
+        {
+            RuntimePatchGate.SetActive(false);
+            if (_resolvedPatches == null)
+            {
+                var failures = new List<Exception>();
+                try { SetWorkThrottleOwnerOrThrow(false); }
+                catch (Exception error) { failures.Add(error); }
+                try { UnpatchSelfAndVerifyNoOwnedResidue(); }
+                catch (Exception error) { failures.Add(error); }
+
+                return failures.Count == 0
+                    ? new ManagedPatchResult(true, "No resolved Harmony transaction remained active.")
+                    : new ManagedPatchResult(
+                        false,
+                        new AggregateException("Fallback Harmony cleanup failed.", failures).ToString());
+            }
+
+            return _patchLifecycle.Deactivate(
+                _resolvedPatches,
+                UnpatchSelfAndVerifyNoOwnedResidue,
+                HasExpectedHarmonyPatch,
+                RuntimePatchGate.SetActive,
+                SetWorkThrottleOwnerOrThrow);
+        }
+
+        private static void SetWorkThrottleOwnerOrThrow(bool want)
+        {
+            if (!SharedWorkThrottleBypass.SetOwner(MyPluginInfo.PLUGIN_GUID, want, Log))
+                throw new InvalidOperationException("Could not synchronize Player.SkipWorkThrottle ownership.");
         }
 
         private static class SharedWorkThrottleBypass
         {
             private const string OwnersKey = "FarmTogether2.Mods.SkipWorkThrottleOwners";
 
-            internal static void SetOwner(string owner, bool want, ManualLogSource log)
+            internal static bool SetOwner(string owner, bool want, ManualLogSource log)
             {
                 try
                 {
                     Dictionary<string, bool> owners = GetOwners();
                     lock (owners)
                     {
-                        if (want) owners[owner] = true;
-                        else owners.Remove(owner);
+                        bool synchronized = SharedOwnerTransaction.TrySetOwner(
+                            owners,
+                            owner,
+                            want,
+                            value => Player.SkipWorkThrottle = value,
+                            out bool sharedWant,
+                            out string failure);
+                        if (!synchronized)
+                            throw new InvalidOperationException(failure);
 
-                        bool sharedWant = owners.Count > 0;
-                        Player.SkipWorkThrottle = sharedWant;
-                        log.LogInfo($"[throttle] owner={owner} want={want}, Player.SkipWorkThrottle={Player.SkipWorkThrottle}, owners={owners.Count}");
+                        NoThrowAction.Invoke(() =>
+                            log.LogInfo($"[throttle] owner={owner} want={want}, Player.SkipWorkThrottle={Player.SkipWorkThrottle}, owners={owners.Count}"));
+                        return true;
                     }
                 }
                 catch (Exception e)
                 {
-                    log.LogWarning($"[throttle] Could not set Player.SkipWorkThrottle: {e.Message}");
+                    NoThrowAction.Invoke(() =>
+                        log.LogWarning($"[throttle] Could not set Player.SkipWorkThrottle: {e.Message}"));
+                    return false;
                 }
             }
 
@@ -338,40 +851,68 @@ namespace FarmTogether2.FarmhandSpeedMod
             float m = CurrentMultiplier();
             if (m <= 1f) return;
 
-            try
+            _workDurationMember ??= FloatMember.Resolve(typeof(FarmhandView), "workDuration");
+            _workAnimDurationMember ??= FloatMember.Resolve(typeof(FarmhandView), "workAnimationDuration");
+
+            if (!_workDurationMember.Resolved || !_workAnimDurationMember.Resolved)
             {
-                _workDurationMember ??= FloatMember.Resolve(typeof(FarmhandView), "workDuration");
-                _workAnimDurationMember ??= FloatMember.Resolve(typeof(FarmhandView), "workAnimationDuration");
+                WarnWorkDurationOnce("both workDuration and workAnimationDuration must resolve on FarmhandView " +
+                                     "before either value can be changed (interop layout differs); " +
+                                     "enable BoostWorkDurationGlobal as a fallback");
+                return;
+            }
 
-                if (!_workDurationMember.Resolved && !_workAnimDurationMember.Resolved)
-                {
-                    WarnWorkDurationOnce("could not resolve workDuration/workAnimationDuration on FarmhandView " +
-                                         "(interop layout differs) — enable BoostWorkDurationGlobal as a fallback");
-                    return;
-                }
-
-                float wdBefore = _workDurationMember.Resolved ? _workDurationMember.Get(view) : 0f;
-                float waBefore = _workAnimDurationMember.Resolved ? _workAnimDurationMember.Get(view) : 0f;
-
-                if (_workDurationMember.Resolved) _workDurationMember.Set(view, ScaleDownDuration(wdBefore, m));
-                if (_workAnimDurationMember.Resolved) _workAnimDurationMember.Set(view, ScaleDownDuration(waBefore, m));
-
+            var before = new FloatPair(
+                _workDurationMember.Get(view),
+                _workAnimDurationMember.Get(view));
+            IntPtr viewPointer = view.Pointer;
+            if (viewPointer == IntPtr.Zero)
+                throw new InvalidOperationException("FarmhandView.Pointer was zero.");
+            var viewIdentity = new NativeObjectIdentity(viewPointer, view.GetInstanceID());
+            if (!WorkDurationOwnership.ShouldScale(viewIdentity, before))
+            {
                 if (DebugLog.Value)
-                    DebugThrottled("startwork", $"[work] StartWorking via {_workDurationMember.Kind}: " +
-                        $"workDuration {wdBefore:F3}->{ScaleDownDuration(wdBefore, m):F3}, " +
-                        $"anim {waBefore:F3}->{ScaleDownDuration(waBefore, m):F3} (x{m})");
+                {
+                    DebugThrottled(
+                        "startwork-owned",
+                        () => "[work] StartWorking left the plugin's last scaled duration pair unchanged; " +
+                            "skipping duplicate scaling.");
+                }
+                return;
             }
-            catch (Exception e)
-            {
-                WarnWorkDurationOnce(e.Message);
-            }
+
+            if (!WorkDurationScaling.TryScale(
+                    _workDurationMember.Resolved,
+                    _workAnimDurationMember.Resolved,
+                    before,
+                    m,
+                    MinWorkDuration,
+                    out FloatPair scaled))
+                return;
+
+            FloatPairTransaction.Write(
+                before,
+                scaled,
+                value => _workDurationMember.Set(view, value),
+                value => _workAnimDurationMember.Set(view, value));
+            WorkDurationOwnership.Record(viewIdentity, scaled);
+
+            if (DebugLog.Value)
+                DebugThrottled("startwork", () =>
+                    $"[work] StartWorking via {_workDurationMember.Kind}/{_workAnimDurationMember.Kind}: " +
+                    $"workDuration {before.First:F3}->{scaled.First:F3}, " +
+                    $"anim {before.Second:F3}->{scaled.Second:F3} (x{m})");
+        }
+
+        internal static void ResetWorkDurationOwnership()
+        {
+            WorkDurationOwnership.Reset();
         }
 
         private static void WarnWorkDurationOnce(string reason)
         {
-            if (_warnedWorkDuration) return;
-            _warnedWorkDuration = true;
-            Log.LogWarning($"[work] Farmhand work-duration boost inactive: {reason}");
+            if (Interlocked.Exchange(ref _warnedWorkDuration, 1) != 0) return;
+            SafeLogWarning($"[work] Farmhand work-duration boost inactive: {reason}");
         }
 
         // IDLE-CUT lever: UpdateIdle gates the dwell on (now - lastStateChangeTime >= IdleTime ~1s).
@@ -386,188 +927,407 @@ namespace FarmTogether2.FarmhandSpeedMod
                 _lastStateChangeMember ??= FloatMember.Resolve(typeof(FarmhandView), "lastStateChangeTime");
                 if (!_lastStateChangeMember.Resolved)
                 {
-                    if (!_warnedIdleCut) { _warnedIdleCut = true; Log.LogWarning("[idle] could not resolve lastStateChangeTime; idle-cut inactive."); }
+                    if (Interlocked.Exchange(ref _warnedIdleCut, 1) == 0)
+                        SafeLogWarning("[idle] could not resolve lastStateChangeTime; idle-cut inactive.");
                     return;
                 }
                 _lastStateChangeMember.Set(view, _lastStateChangeMember.Get(view) - 5f);
             }
             catch (Exception e)
             {
-                if (!_warnedIdleCut) { _warnedIdleCut = true; Log.LogWarning($"[idle] idle-cut inactive: {e.Message}"); }
+                if (Interlocked.Exchange(ref _warnedIdleCut, 1) == 0)
+                    SafeLogWarning($"[idle] idle-cut inactive: {e.Message}");
+                throw;
             }
         }
 
         // ----------------------------------------------------------------------------------
         // Layer 3: RVA float patches for the inlined LocalFarmhandView idle/teleport consts.
         // ----------------------------------------------------------------------------------
-        private void ApplyIdleCutPatch()
+        private NativeFloatPatchResult ReconcileNativeIdlePatch(bool shouldApply, string reason)
         {
-            if (!CutIdleTime.Value)
+            bool idleSet = !string.IsNullOrWhiteSpace(IdleTimeRva.Value);
+            bool afterWorkSet = !string.IsNullOrWhiteSpace(IdleTimeAfterWorkRva.Value);
+            bool teleportSet = !string.IsNullOrWhiteSpace(TeleportDistanceRva.Value);
+            bool anyRvaSet = idleSet || afterWorkSet || teleportSet;
+
+            if (!shouldApply || !anyRvaSet)
             {
-                Log.LogInfo("[idle] Idle/teleport RVA patch disabled.");
-                return;
-            }
-            if (RespectAntiCheatCap.Value)
-            {
-                Log.LogInfo("[idle] Idle/teleport RVA patch skipped (RespectAntiCheatCap is true).");
-                return;
+                NativeFloatPatchResult restored = RestoreCurrentNativeIdlePatch();
+                if (restored.Success && !anyRvaSet)
+                    return new NativeFloatPatchResult(true, false, "Native idle RVAs are empty; the optional patch is inactive.");
+                return restored;
             }
 
+            if (!idleSet || !afterWorkSet || !teleportSet)
+            {
+                NativeFloatPatchResult restored = RestoreCurrentNativeIdlePatch();
+                if (!restored.Success) return restored;
+                SafeLogWarning("[idle] Set all three RVAs together; the native patch remains inactive.");
+                return new NativeFloatPatchResult(true, false, "The native RVA configuration is incomplete.");
+            }
+
+            if (!RvaParser.TryParse(IdleTimeRva.Value, out uint idleRva) ||
+                !RvaParser.TryParse(IdleTimeAfterWorkRva.Value, out uint afterWorkRva) ||
+                !RvaParser.TryParse(TeleportDistanceRva.Value, out uint teleportRva))
+            {
+                NativeFloatPatchResult restored = RestoreCurrentNativeIdlePatch();
+                if (!restored.Success) return restored;
+                SafeLogWarning("[idle] RVAs must be unsigned hexadecimal or decimal values; the native patch remains inactive.");
+                return new NativeFloatPatchResult(true, false, "The native RVA configuration is invalid.");
+            }
+
+            string key = $"{idleRva:X8}:{afterWorkRva:X8}:{teleportRva:X8}";
+            if (_nativeIdlePatchSet != null && !string.Equals(_nativeIdlePatchKey, key, StringComparison.Ordinal))
+            {
+                NativeFloatPatchResult restored = RestoreCurrentNativeIdlePatch();
+                if (!restored.Success) return restored;
+            }
+
+            if (_nativeIdlePatchSet == null)
+            {
+                if (!TryFindModule("GameAssembly.dll", out NativeModuleInfo module, out string moduleFailure))
+                    return new NativeFloatPatchResult(false, false, moduleFailure);
+
+                var memory = new ProcessNativeFloatMemory(module.BaseAddress, module.MemorySize);
+                _nativeIdlePatchSet = new NativeFloatPatchSet(
+                    memory,
+                    new NativeFloatPatchTarget(idleRva, Vanilla_IdleTime, "IdleTime"),
+                    new NativeFloatPatchTarget(afterWorkRva, Vanilla_IdleTime_AfterWork, "IdleTime_AfterWork"),
+                    new NativeFloatPatchTarget(teleportRva, Vanilla_TeleportDistance, "TeleportDistance"));
+                _nativeIdlePatchKey = key;
+            }
+
+            NativeFloatPatchResult result = _nativeIdlePatchSet.Reconcile(
+                true,
+                IdleTimeValue.Value,
+                IdleTimeAfterWorkValue.Value,
+                TeleportDistanceValue.Value);
+            if (result.Success)
+                SafeLogInfo($"[idle] Native idle patch synchronized ({reason}, module-bounded transaction).");
+            return result;
+        }
+
+        private NativeFloatPatchResult RestoreCurrentNativeIdlePatch()
+        {
+            if (_nativeIdlePatchSet == null)
+                return new NativeFloatPatchResult(true, false, "Native idle patch is inactive.");
+
+            NativeFloatPatchResult result = _nativeIdlePatchSet.Reconcile(false);
+            if (result.Success && !result.Active && !result.Uncertain)
+            {
+                _nativeIdlePatchSet = null;
+                _nativeIdlePatchKey = null;
+            }
+            if (result.HadExternalDrift)
+                SafeLogWarning($"[idle] {result.Message}");
+            return result;
+        }
+
+        private readonly struct NativeModuleInfo
+        {
+            internal NativeModuleInfo(IntPtr baseAddress, uint memorySize)
+            {
+                BaseAddress = baseAddress;
+                MemorySize = memorySize;
+            }
+
+            internal IntPtr BaseAddress { get; }
+            internal uint MemorySize { get; }
+        }
+
+        private static bool TryFindModule(
+            string moduleName,
+            out NativeModuleInfo moduleInfo,
+            out string failure)
+        {
             try
             {
-                IntPtr gameAssembly = FindModuleBase("GameAssembly.dll");
-                if (gameAssembly == IntPtr.Zero)
+                using Process process = Process.GetCurrentProcess();
+                foreach (ProcessModule module in process.Modules)
                 {
-                    Log.LogWarning("[idle] GameAssembly.dll module not found.");
-                    return;
+                    if (!string.Equals(module.ModuleName, moduleName, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    int moduleMemorySize = module.ModuleMemorySize;
+                    if (moduleMemorySize <= 0)
+                    {
+                        moduleInfo = default;
+                        failure = $"[idle] {moduleName} reported invalid ModuleMemorySize {moduleMemorySize}.";
+                        return false;
+                    }
+
+                    moduleInfo = new NativeModuleInfo(module.BaseAddress, checked((uint)moduleMemorySize));
+                    failure = string.Empty;
+                    return true;
                 }
 
-                TryPatchConst(gameAssembly, IdleTimeRva.Value, IdleTimeValue.Value, Vanilla_IdleTime, "IdleTime");
-                TryPatchConst(gameAssembly, IdleTimeAfterWorkRva.Value, IdleTimeAfterWorkValue.Value, Vanilla_IdleTime_AfterWork, "IdleTime_AfterWork");
-                TryPatchConst(gameAssembly, TeleportDistanceRva.Value, TeleportDistanceValue.Value, Vanilla_TeleportDistance, "TeleportDistance");
+                moduleInfo = default;
+                failure = $"[idle] {moduleName} module was not found.";
+                return false;
             }
-            catch (Exception e)
+            catch (Exception error)
             {
-                Log.LogWarning($"[idle] Could not apply idle/teleport RVA patch: {e}");
+                moduleInfo = default;
+                failure = $"[idle] Could not inspect {moduleName}: {error.Message}";
+                return false;
             }
         }
 
-        private static void TryPatchConst(IntPtr moduleBase, string rvaText, float replacement, float expectedOriginal, string label)
+        private sealed class ProcessNativeFloatMemory : INativeFloatMemory, IProtectedMemoryAccess
         {
-            if (string.IsNullOrWhiteSpace(rvaText))
-            {
-                Log.LogInfo($"[idle] {label} RVA not set; skipping. Find the .rdata float RVA with Cpp2IL/IDA to enable.");
-                return;
-            }
-            if (!TryParseRva(rvaText, out int rva))
-            {
-                Log.LogWarning($"[idle] {label} RVA '{rvaText}' is not a valid hex/decimal address; skipping.");
-                return;
-            }
-            PatchFloat(moduleBase, rva, replacement, expectedOriginal, label);
-        }
+            private readonly IntPtr _moduleBase;
+            private readonly uint _moduleSize;
 
-        private static bool TryParseRva(string text, out int rva)
-        {
-            text = text.Trim();
-            if (text.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-                return int.TryParse(text.Substring(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out rva);
-            return int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out rva);
-        }
-
-        private static IntPtr FindModuleBase(string moduleName)
-        {
-            using Process process = Process.GetCurrentProcess();
-            foreach (ProcessModule module in process.Modules)
+            internal ProcessNativeFloatMemory(IntPtr moduleBase, uint moduleSize)
             {
-                if (string.Equals(module.ModuleName, moduleName, StringComparison.OrdinalIgnoreCase))
-                    return module.BaseAddress;
-            }
-            return IntPtr.Zero;
-        }
-
-        private static void PatchFloat(IntPtr moduleBase, int rva, float replacement, float expectedOriginal, string label)
-        {
-            IntPtr address = IntPtr.Add(moduleBase, rva);
-            byte[] currentBytes = new byte[sizeof(float)];
-            Marshal.Copy(address, currentBytes, 0, currentBytes.Length);
-            float current = BitConverter.ToSingle(currentBytes, 0);
-
-            if (Math.Abs(current - replacement) < 0.000001f)
-            {
-                Log.LogInfo($"[idle] {label} already patched at RVA 0x{rva:X}: {current:F4}");
-                return;
-            }
-            if (Math.Abs(current - expectedOriginal) > 0.01f)
-            {
-                Log.LogWarning($"[idle] {label} at RVA 0x{rva:X} expected {expectedOriginal:F4}, found {current:F4}. " +
-                               $"WRONG RVA can corrupt code — NOT patching. Re-locate the address.");
-                return;
+                if (moduleBase == IntPtr.Zero) throw new ArgumentException("Module base cannot be zero.", nameof(moduleBase));
+                if (moduleSize == 0u) throw new ArgumentOutOfRangeException(nameof(moduleSize));
+                _moduleBase = moduleBase;
+                _moduleSize = moduleSize;
             }
 
-            byte[] replacementBytes = BitConverter.GetBytes(replacement);
-            if (!VirtualProtect(address, (UIntPtr)replacementBytes.Length, PageExecuteReadWrite, out uint oldProtect))
-                throw new InvalidOperationException($"VirtualProtect failed for {label} at RVA 0x{rva:X}");
-            try
+            public bool IsRangeValid(uint rva, uint byteCount) =>
+                NativeAddressRange.Contains(_moduleSize, rva, byteCount);
+
+            public byte[] ReadBytes(uint rva, int byteCount)
             {
-                Marshal.Copy(replacementBytes, 0, address, replacementBytes.Length);
+                if (byteCount < 0 || !IsRangeValid(rva, checked((uint)byteCount)))
+                    throw new ArgumentOutOfRangeException(nameof(rva), "Native read is outside GameAssembly.dll.");
+
+                byte[] bytes = new byte[byteCount];
+                Marshal.Copy(AddressOf(rva), bytes, 0, byteCount);
+                return bytes;
             }
-            finally
+
+            public ProtectedWriteResult WriteBytes(
+                uint rva,
+                byte[] bytes,
+                uint? originalProtectionToRestore)
             {
-                VirtualProtect(address, (UIntPtr)replacementBytes.Length, oldProtect, out _);
+                return ProtectedMemoryWriter.Write(this, rva, bytes, originalProtectionToRestore);
             }
-            Log.LogInfo($"[idle] Patched {label} at RVA 0x{rva:X}: {current:F4} -> {replacement:F4}");
+
+            public ProtectionRestoreResult RetryRestoreProtection(
+                uint rva,
+                uint byteCount,
+                uint originalProtection)
+            {
+                return ProtectedMemoryWriter.RestoreProtection(
+                    this,
+                    rva,
+                    byteCount,
+                    originalProtection);
+            }
+
+            public uint MakeWritable(uint rva, uint byteCount)
+            {
+                AssertRange(rva, byteCount);
+                if (!VirtualProtect(AddressOf(rva), new UIntPtr(byteCount), PageExecuteReadWrite, out uint oldProtect))
+                    throw new InvalidOperationException(
+                        $"VirtualProtect could not enable writes at RVA 0x{rva:X} (Win32 {Marshal.GetLastWin32Error()}).");
+                return oldProtect;
+            }
+
+            public void CopyBytes(uint rva, byte[] bytes)
+            {
+                if (bytes == null) throw new ArgumentNullException(nameof(bytes));
+                AssertRange(rva, checked((uint)bytes.Length));
+                Marshal.Copy(bytes, 0, AddressOf(rva), bytes.Length);
+            }
+
+            public void RestoreProtection(uint rva, uint byteCount, uint protection)
+            {
+                AssertRange(rva, byteCount);
+                if (!VirtualProtect(AddressOf(rva), new UIntPtr(byteCount), protection, out _))
+                    throw new InvalidOperationException(
+                        $"VirtualProtect could not restore protection at RVA 0x{rva:X} (Win32 {Marshal.GetLastWin32Error()}).");
+            }
+
+            private IntPtr AddressOf(uint rva) =>
+                new IntPtr(checked(_moduleBase.ToInt64() + (long)rva));
+
+            private void AssertRange(uint rva, uint byteCount)
+            {
+                if (!IsRangeValid(rva, byteCount))
+                    throw new ArgumentOutOfRangeException(nameof(rva), "Native range is outside GameAssembly.dll.");
+            }
         }
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool VirtualProtect(IntPtr lpAddress, UIntPtr dwSize, uint flNewProtect, out uint lpflOldProtect);
 
         // ----------------------------------------------------------------------------------
-        // Harmony patch helpers (mirrors QoLMod)
+        // Harmony patch helpers. Every configured feature is guarded inside its patch, so the
+        // supported-build patch set can be installed as one required transaction.
         // ----------------------------------------------------------------------------------
-        private bool PatchPostfix(Type targetType, string targetName, Type patchType, string postfixName, bool required)
+        private readonly struct ResolvedHarmonyPatch
         {
-            try
+            internal ResolvedHarmonyPatch(MethodInfo target, MethodInfo patch, bool prefix)
             {
-                MethodInfo? target = FindMethod(targetType, targetName);
-                MethodInfo? postfix = AccessTools.Method(patchType, postfixName);
-                if (target == null || postfix == null)
-                {
-                    string message = $"Patch target missing: {targetType.FullName}.{targetName} -> {patchType.Name}.{postfixName}";
-                    if (required) Log.LogError(message); else Log.LogWarning(message);
-                    return false;
-                }
-                _harmony.Patch(target, postfix: new HarmonyMethod(postfix));
-                Log.LogInfo($"Patched {targetType.Name}.{target.Name} with {patchType.Name}.{postfixName}");
-                return true;
+                Target = target;
+                Patch = patch;
+                Prefix = prefix;
             }
-            catch (Exception e)
+
+            internal MethodInfo Target { get; }
+            internal MethodInfo Patch { get; }
+            internal bool Prefix { get; }
+        }
+
+        private static ResolvedHarmonyPatch ResolveRequiredPostfix(
+            Type targetType,
+            string targetName,
+            Type patchType,
+            string postfixName,
+            Func<MethodInfo, bool>? targetFilter = null)
+        {
+            MethodInfo target = FindMethod(targetType, targetName, targetFilter)
+                ?? throw new MissingMethodException(targetType.FullName, targetName);
+            MethodInfo postfix = AccessTools.Method(patchType, postfixName)
+                ?? throw new MissingMethodException(patchType.FullName, postfixName);
+            return new ResolvedHarmonyPatch(target, postfix, prefix: false);
+        }
+
+        private static ResolvedHarmonyPatch ResolveRequiredPrefix(
+            Type targetType,
+            string targetName,
+            Type patchType,
+            string prefixName)
+        {
+            MethodInfo target = FindMethod(targetType, targetName)
+                ?? throw new MissingMethodException(targetType.FullName, targetName);
+            MethodInfo prefix = AccessTools.Method(patchType, prefixName)
+                ?? throw new MissingMethodException(patchType.FullName, prefixName);
+            return new ResolvedHarmonyPatch(target, prefix, prefix: true);
+        }
+
+        private void ApplyResolvedPatch(ResolvedHarmonyPatch patch)
+        {
+            if (patch.Prefix)
+                _harmony.Patch(patch.Target, prefix: new HarmonyMethod(patch.Patch));
+            else
+                _harmony.Patch(patch.Target, postfix: new HarmonyMethod(patch.Patch));
+
+            Log.LogInfo(
+                $"Patched {patch.Target.DeclaringType?.Name}.{patch.Target.Name} with " +
+                $"{patch.Patch.DeclaringType?.Name}.{patch.Patch.Name}");
+        }
+
+        private static bool HasExpectedHarmonyPatch(ResolvedHarmonyPatch patch)
+        {
+            Patches? patchInfo = Harmony.GetPatchInfo(patch.Target);
+            if (patchInfo == null) return false;
+
+            IEnumerable<Patch> candidates = patch.Prefix
+                ? patchInfo.Prefixes
+                : patchInfo.Postfixes;
+            int matches = 0;
+            foreach (Patch candidate in candidates)
             {
-                string message = $"Patch failed: {targetType.FullName}.{targetName}: {e}";
-                if (required) Log.LogError(message); else Log.LogWarning(message);
-                return false;
+                if (string.Equals(candidate.owner, MyPluginInfo.PLUGIN_GUID, StringComparison.Ordinal) &&
+                    candidate.PatchMethod == patch.Patch)
+                {
+                    matches++;
+                }
+            }
+
+            return matches == 1;
+        }
+
+        private void SetRuntimePatchGateWithVerification(bool active)
+        {
+            if (active)
+                VerifyExactOwnedHarmonySet();
+            RuntimePatchGate.SetActive(active);
+        }
+
+        private void VerifyExactOwnedHarmonySet()
+        {
+            ResolvedHarmonyPatch[] expected = _resolvedPatches
+                ?? throw new InvalidOperationException("Required Harmony patches were not resolved.");
+
+            for (int index = 0; index < expected.Length; index++)
+            {
+                if (!HasExpectedHarmonyPatch(expected[index]))
+                {
+                    throw new InvalidOperationException(
+                        $"Required Harmony patch {index} does not have exactly one expected " +
+                        $"{(expected[index].Prefix ? "prefix" : "postfix")} method.");
+                }
+            }
+
+            int ownedPatchCount = CountAllOwnedHarmonyPatches();
+            if (ownedPatchCount != expected.Length)
+            {
+                throw new InvalidOperationException(
+                    $"Harmony owner {MyPluginInfo.PLUGIN_GUID} has {ownedPatchCount} patches; " +
+                    $"exactly {expected.Length} resolved patches are required.");
             }
         }
 
-        private bool PatchPrefix(Type targetType, string targetName, Type patchType, string prefixName, bool required)
+        private void UnpatchSelfAndVerifyNoOwnedResidue()
         {
-            try
+            _harmony.UnpatchSelf();
+            int residue = CountAllOwnedHarmonyPatches();
+            if (residue != 0)
             {
-                MethodInfo? target = FindMethod(targetType, targetName);
-                MethodInfo? prefix = AccessTools.Method(patchType, prefixName);
-                if (target == null || prefix == null)
-                {
-                    string message = $"Patch target missing: {targetType.FullName}.{targetName} -> {patchType.Name}.{prefixName}";
-                    if (required) Log.LogError(message); else Log.LogWarning(message);
-                    return false;
-                }
-                _harmony.Patch(target, prefix: new HarmonyMethod(prefix));
-                Log.LogInfo($"Patched {targetType.Name}.{target.Name} with {patchType.Name}.{prefixName}");
-                return true;
-            }
-            catch (Exception e)
-            {
-                string message = $"Patch failed: {targetType.FullName}.{targetName}: {e}";
-                if (required) Log.LogError(message); else Log.LogWarning(message);
-                return false;
+                throw new InvalidOperationException(
+                    $"Harmony owner {MyPluginInfo.PLUGIN_GUID} still has {residue} patch(es) after UnpatchSelf.");
             }
         }
 
-        private static MethodInfo? FindMethod(Type targetType, string targetName)
+        private static int CountAllOwnedHarmonyPatches()
         {
-            MethodInfo? direct = AccessTools.Method(targetType, targetName);
-            if (direct != null) return direct;
+            int count = 0;
+            foreach (MethodBase target in Harmony.GetAllPatchedMethods())
+            {
+                Patches? patchInfo = Harmony.GetPatchInfo(target);
+                if (patchInfo == null) continue;
 
+                count += CountOwnedHarmonyPatches(patchInfo.Prefixes);
+                count += CountOwnedHarmonyPatches(patchInfo.Postfixes);
+                count += CountOwnedHarmonyPatches(patchInfo.Transpilers);
+                count += CountOwnedHarmonyPatches(patchInfo.Finalizers);
+                count += CountOwnedHarmonyPatches(patchInfo.ILManipulators);
+            }
+
+            return count;
+        }
+
+        private static int CountOwnedHarmonyPatches(IEnumerable<Patch> patches)
+        {
+            int count = 0;
+            foreach (Patch patch in patches)
+            {
+                if (string.Equals(patch.owner, MyPluginInfo.PLUGIN_GUID, StringComparison.Ordinal))
+                    count++;
+            }
+
+            return count;
+        }
+
+        private static MethodInfo? FindMethod(
+            Type targetType,
+            string targetName,
+            Func<MethodInfo, bool>? targetFilter = null)
+        {
             string shortName = targetName.Contains(".")
                 ? targetName.Substring(targetName.LastIndexOf('.') + 1)
                 : targetName;
 
+            MethodInfo? selected = null;
             foreach (MethodInfo method in AccessTools.GetDeclaredMethods(targetType))
             {
-                if (method.Name == targetName || method.Name.EndsWith("." + shortName, StringComparison.Ordinal))
-                    return method;
+                if (method.Name != targetName && !method.Name.EndsWith("." + shortName, StringComparison.Ordinal))
+                    continue;
+                if (targetFilter != null && !targetFilter(method)) continue;
+                if (selected != null)
+                    throw new AmbiguousMatchException(
+                        $"Multiple methods match {targetType.FullName}.{targetName}; an exact filter is required.");
+                selected = method;
             }
-            return null;
+            return selected;
         }
 
         // ----------------------------------------------------------------------------------
@@ -575,14 +1335,38 @@ namespace FarmTogether2.FarmhandSpeedMod
         // ----------------------------------------------------------------------------------
         private static readonly System.Collections.Generic.Dictionary<string, float> _lastLogAt =
             new System.Collections.Generic.Dictionary<string, float>();
+        private static readonly object _debugLogLock = new object();
 
-        internal static void DebugThrottled(string key, string message)
+        internal static void DebugThrottled(string key, Func<string> messageFactory)
         {
-            if (!DebugLog.Value) return;
-            float now = Time.realtimeSinceStartup;
-            if (_lastLogAt.TryGetValue(key, out float last) && now - last < 1.0f) return;
-            _lastLogAt[key] = now;
-            Log.LogInfo(message);
+            NoThrowAction.Invoke(() =>
+            {
+                if (!DebugLog.Value) return;
+                float now = Time.realtimeSinceStartup;
+                lock (_debugLogLock)
+                {
+                    if (_lastLogAt.TryGetValue(key, out float last) && now - last < 1.0f) return;
+                    _lastLogAt[key] = now;
+                }
+
+                string? message = LazyDebugMessage.Create(DebugLog.Value, messageFactory);
+                if (message != null) SafeLogInfo(message);
+            });
+        }
+
+        internal static void SafeLogInfo(string message)
+        {
+            NoThrowAction.Invoke(() => Log?.LogInfo(message));
+        }
+
+        internal static void SafeLogWarning(string message)
+        {
+            NoThrowAction.Invoke(() => Log?.LogWarning(message));
+        }
+
+        internal static void SafeLogError(string message)
+        {
+            NoThrowAction.Invoke(() => Log?.LogError(message));
         }
 
         // Resolves a float-typed member by name as either a property (preferred for Il2CppInterop
@@ -623,43 +1407,76 @@ namespace FarmTogether2.FarmhandSpeedMod
     {
         internal static void Postfix(FarmhandView __instance)
         {
-            Plugin.ScaleFarmhandWorkDuration(__instance);
+            try
+            {
+                if (!RuntimePatchGate.IsActive) return;
+                Plugin.ScaleFarmhandWorkDuration(__instance);
+            }
+            catch (Exception error)
+            {
+                Plugin.RequestRuntimeCleanupFromPatch("FarmhandView.StartWorking postfix failed", error);
+            }
         }
     }
 
-    // === FALLBACK: shared work-duration source (also affects the player's manual hand-work) ==
+    // === FALLBACK: shared work-duration source for every usingVehicle=false call =============
     internal static class WorkDurationGlobal_Patch
     {
         internal static void Postfix(ref float __result, ref float animationDuration, bool usingVehicle)
         {
-            if (!Plugin.Enabled.Value || usingVehicle) return;   // skip vehicle/tractor work
-            float m = Plugin.CurrentMultiplier();
-            if (m <= 1f) return;
+            try
+            {
+                if (!RuntimePatchGate.IsActive) return;
+                if (!Plugin.Enabled.Value || !Plugin.BoostWorkDurationGlobal.Value || usingVehicle) return;
+                float m = Plugin.CurrentMultiplier();
+                if (m <= 1f) return;
 
-            float before = __result;
-            __result = Plugin.ScaleDownDuration(__result, m);
-            animationDuration = Plugin.ScaleDownDuration(animationDuration, m);
-            Plugin.DebugThrottled("workdur", $"[work] WorkDuration(global) {before:F3}->{__result:F3} (x{m})");
+                float before = __result;
+                __result = Plugin.ScaleDownDuration(__result, m);
+                animationDuration = Plugin.ScaleDownDuration(animationDuration, m);
+                if (Plugin.DebugLog.Value)
+                {
+                    float after = __result;
+                    Plugin.DebugThrottled("workdur", () =>
+                        $"[work] WorkDuration(global) {before:F3}->{after:F3} (x{m})");
+                }
+            }
+            catch (Exception error)
+            {
+                Plugin.RequestRuntimeCleanupFromPatch("GameGlobals.Game.WorkDuration postfix failed", error);
+            }
         }
     }
 
-    // === Farmhand walking speed between tiles (LocalFarmhandView.UpdateGoingToTile) =======
-    // The `speed` arg (positional __0) is the actual per-frame walk speed. Scaling it x mult is
-    // the verified movement lever (get_Speed is never called for walking). Conservative mode clamps
-    // to NpcSpeedMax (1.95). Boost runs whenever enabled; the [walk] line logs only under DebugLog.
+    // === Movement argument used by LocalFarmhandView.UpdateGoingToTile =====================
+    // Scale the method's float argument (positional __0). Conservative mode still allows the
+    // configured multiplier but caps the resulting argument at NpcSpeedMax (1.95).
     internal static class FarmhandWalk_Patch
     {
         internal static void Prefix(ref float __0)
         {
-            if (!Plugin.Enabled.Value || !Plugin.BoostMovement.Value) return;
-            float m = Plugin.CurrentMultiplier();
-            if (m <= 1f) return;
+            try
+            {
+                if (!RuntimePatchGate.IsActive) return;
+                if (!Plugin.Enabled.Value || !Plugin.BoostMovement.Value) return;
+                float m = Plugin.CurrentMultiplier();
+                if (m <= 1f) return;
 
-            float before = __0;
-            __0 *= m;
-            if (Plugin.RespectAntiCheatCap.Value && __0 > Plugin.NpcSpeedMax)
-                __0 = Plugin.NpcSpeedMax;
-            Plugin.DebugThrottled("walk", $"[walk] Farmhand walk speed {before:F2}->{__0:F2} (x{m})");
+                float before = __0;
+                __0 *= m;
+                if (Plugin.RespectAntiCheatCap.Value && __0 > Plugin.NpcSpeedMax)
+                    __0 = Plugin.NpcSpeedMax;
+                if (Plugin.DebugLog.Value)
+                {
+                    float after = __0;
+                    Plugin.DebugThrottled("walk", () =>
+                        $"[walk] Farmhand walk speed {before:F2}->{after:F2} (x{m})");
+                }
+            }
+            catch (Exception error)
+            {
+                Plugin.RequestRuntimeCleanupFromPatch("LocalFarmhandView.UpdateGoingToTile prefix failed", error);
+            }
         }
     }
 
@@ -668,16 +1485,24 @@ namespace FarmTogether2.FarmhandSpeedMod
     {
         internal static void Postfix(ref uint __result)
         {
-            if (!Plugin.Enabled.Value || !Plugin.BoostEnergy.Value) return;
-            if (Plugin.RespectAntiCheatCap.Value)
+            try
             {
-                if (__result > Plugin.Farmhand_MaxEnergy) __result = Plugin.Farmhand_MaxEnergy;
-                return;
+                if (!RuntimePatchGate.IsActive) return;
+                if (!Plugin.Enabled.Value || !Plugin.BoostEnergy.Value) return;
+                if (Plugin.RespectAntiCheatCap.Value)
+                {
+                    if (__result > Plugin.Farmhand_MaxEnergy) __result = Plugin.Farmhand_MaxEnergy;
+                    return;
+                }
+                float m = Plugin.CurrentMultiplier();
+                if (m <= 1f) return;
+                double boosted = __result * (double)m;
+                __result = boosted >= uint.MaxValue ? uint.MaxValue : (uint)boosted;
             }
-            float m = Plugin.CurrentMultiplier();
-            if (m <= 1f) return;
-            double boosted = __result * (double)m;
-            __result = boosted >= uint.MaxValue ? uint.MaxValue : (uint)boosted;
+            catch (Exception error)
+            {
+                Plugin.RequestRuntimeCleanupFromPatch("FarmhandBuilding.get_MaxEnergy postfix failed", error);
+            }
         }
     }
 
@@ -686,29 +1511,136 @@ namespace FarmTogether2.FarmhandSpeedMod
     {
         internal static void Prefix(ref uint energy)
         {
-            if (!Plugin.Enabled.Value || !Plugin.BoostEnergy.Value || Plugin.RespectAntiCheatCap.Value) return;
-            float m = Plugin.CurrentMultiplier();
-            if (m <= 1f) return;
-            double boosted = energy * (double)m;
-            energy = boosted >= uint.MaxValue ? uint.MaxValue : (uint)boosted;
+            try
+            {
+                if (!RuntimePatchGate.IsActive) return;
+                if (!Plugin.Enabled.Value || !Plugin.BoostEnergy.Value || Plugin.RespectAntiCheatCap.Value) return;
+                float m = Plugin.CurrentMultiplier();
+                if (m <= 1f) return;
+                double boosted = energy * (double)m;
+                energy = boosted >= uint.MaxValue ? uint.MaxValue : (uint)boosted;
+            }
+            catch (Exception error)
+            {
+                Plugin.RequestRuntimeCleanupFromPatch("FarmhandBuilding.IncreaseEnergy prefix failed", error);
+            }
         }
     }
 
-    // === THE REAL throughput lever: farmhand building server tick (FarmhandBuilding.Tick) ==
-    // The view layer (workDuration/walk/idle) is cosmetic — the authoritative harvest/plant cadence
-    // is driven by the building's server Tick(ticksPassed). Multiplying ticksPassed makes the building
-    // advance its work schedule ×mult faster => real ×mult throughput. (Drains energy ×mult too.)
+    // === Per-building tick input (FarmhandBuilding.Tick) ================================
+    // Scale ticksPassed before the game handles this building's tick-based work and energy state.
+    // Separate accumulators preserve fractional multipliers without moving remainder between workers.
     internal static class FarmhandTick_Patch
     {
-        internal static void Prefix(ref uint ticksPassed)
+        private static readonly NativeIdentityFractionalTickAccumulators TickAccumulators =
+            new NativeIdentityFractionalTickAccumulators();
+        private static int _warnedTickIdentityFailure;
+        private static int _warnedRemovalIdentityFailure;
+
+        internal static void ResetAccumulator() => TickAccumulators.Reset();
+
+        internal static void RemoveAccumulator(FarmhandBuilding instance)
         {
-            if (!Plugin.Enabled.Value || !Plugin.BoostWorkRate.Value || Plugin.RespectAntiCheatCap.Value) return;
-            float m = Plugin.CurrentMultiplier();
-            if (m <= 1f || ticksPassed == 0u) return;
-            double boosted = ticksPassed * (double)m;
-            uint before = ticksPassed;
-            ticksPassed = boosted >= uint.MaxValue ? uint.MaxValue : (uint)boosted;
-            Plugin.DebugThrottled("tick", $"[tick] FarmhandBuilding.Tick ticksPassed {before}->{ticksPassed} (x{m})");
+            if (!TryGetIdentity(
+                    instance,
+                    ref _warnedRemovalIdentityFailure,
+                    "the stale tick accumulator could not be removed",
+                    out IntPtr pointer,
+                    out uint buildingId)) return;
+            TickAccumulators.Remove(pointer, buildingId);
+        }
+
+        internal static void Prefix(FarmhandBuilding __instance, ref uint ticksPassed)
+        {
+            try
+            {
+                if (!RuntimePatchGate.IsActive) return;
+                if (!Plugin.Enabled.Value || !Plugin.BoostWorkRate.Value || Plugin.RespectAntiCheatCap.Value) return;
+                if (__instance == null) return;
+                float m = Plugin.CurrentMultiplier();
+                if (m <= 1f || ticksPassed == 0u) return;
+                if (!TryGetIdentity(
+                        __instance,
+                        ref _warnedTickIdentityFailure,
+                        "ticksPassed remains unchanged",
+                        out IntPtr pointer,
+                        out uint buildingId)) return;
+                uint before = ticksPassed;
+                ticksPassed = TickAccumulators.Scale(pointer, buildingId, ticksPassed, m);
+                if (Plugin.DebugLog.Value)
+                {
+                    uint after = ticksPassed;
+                    Plugin.DebugThrottled("tick", () =>
+                        $"[tick] FarmhandBuilding.Tick ticksPassed {before}->{after} (x{m})");
+                }
+            }
+            catch (Exception error)
+            {
+                Plugin.RequestRuntimeCleanupFromPatch("FarmhandBuilding.Tick prefix failed", error);
+            }
+        }
+
+        private static bool TryGetIdentity(
+            FarmhandBuilding instance,
+            ref int warningState,
+            string failureEffect,
+            out IntPtr pointer,
+            out uint buildingId)
+        {
+            try
+            {
+                pointer = instance.Pointer;
+                buildingId = instance.Id;
+                if (pointer == IntPtr.Zero)
+                    throw new InvalidOperationException("FarmhandBuilding.Pointer was zero.");
+                return true;
+            }
+            catch (Exception error)
+            {
+                pointer = IntPtr.Zero;
+                buildingId = 0u;
+                if (Interlocked.Exchange(ref warningState, 1) == 0)
+                {
+                    Plugin.SafeLogWarning(
+                        $"[tick] Farmhand identity could not be read; {failureEffect}: " +
+                        $"{error.GetType().Name}: {error.Message}");
+                }
+                return false;
+            }
+        }
+    }
+
+    internal static class FarmhandRemoved_Patch
+    {
+        internal static void Prefix(FarmhandBuilding __instance)
+        {
+            try
+            {
+                if (!RuntimePatchGate.IsActive) return;
+                if (__instance == null) return;
+                FarmhandTick_Patch.RemoveAccumulator(__instance);
+            }
+            catch (Exception error)
+            {
+                Plugin.RequestRuntimeCleanupFromPatch("FarmhandBuilding.Removed prefix failed", error);
+            }
+        }
+    }
+
+    internal static class ClearCurrentFarm_Patch
+    {
+        internal static void Postfix()
+        {
+            try
+            {
+                if (!RuntimePatchGate.IsActive) return;
+                FarmhandTick_Patch.ResetAccumulator();
+                Plugin.ResetWorkDurationOwnership();
+            }
+            catch (Exception error)
+            {
+                Plugin.RequestRuntimeCleanupFromPatch("FarmData.ClearCurrentFarm postfix failed", error);
+            }
         }
     }
 
@@ -717,32 +1649,26 @@ namespace FarmTogether2.FarmhandSpeedMod
     {
         internal static void Postfix(ref Int2 __result)
         {
-            if (!Plugin.Enabled.Value || !Plugin.BoostRange.Value) return;
+            try
+            {
+                if (!RuntimePatchGate.IsActive) return;
+                if (!Plugin.Enabled.Value || !Plugin.BoostRange.Value) return;
 
-            int target = Plugin.MaxWorkRange.Value;
-            int hardMax = Plugin.RespectAntiCheatCap.Value ? Plugin.Farmhand_MaxRange : Plugin.PermissionsBuilding_MaxRange;
-            if (target < 3) target = 3;
-            if (target > hardMax) target = hardMax;
+                int target = Plugin.MaxWorkRange.Value;
+                int hardMax = Plugin.RespectAntiCheatCap.Value ? Plugin.Farmhand_MaxRange : Plugin.PermissionsBuilding_MaxRange;
+                if (target < 3) target = 3;
+                if (target > hardMax) target = hardMax;
 
-            // Only ever expand, never shrink the player's configured area; never exceed the hard cap.
-            if (__result.x < target) __result.x = target;
-            if (__result.y < target) __result.y = target;
-            if (__result.x > hardMax) __result.x = hardMax;
-            if (__result.y > hardMax) __result.y = hardMax;
-        }
-    }
-
-    // === Work-throttle bypass (Player.CheckWorkThrottle) ==================================
-    internal static class WorkThrottle_Patch
-    {
-        internal static void Postfix(ref bool __result)
-        {
-            // DISASM-VERIFIED: CheckWorkThrottle TRUE = do-work / not throttled (0x74CDE0 + caller 0x751CFF).
-            // Bypassing the throttle means forcing TRUE; the previous `__result = false` was inverted (forced
-            // the THROTTLED value). Masked because the static SkipWorkThrottle flag is the real bypass and
-            // suppresses the throttle so this rarely fires — direction corrected anyway.
-            if (Plugin.Enabled.Value && Plugin.BypassWorkThrottle.Value && !Plugin.RespectAntiCheatCap.Value)
-                __result = true;
+                // Expand toward the requested target, then enforce the active hard cap.
+                if (__result.x < target) __result.x = target;
+                if (__result.y < target) __result.y = target;
+                if (__result.x > hardMax) __result.x = hardMax;
+                if (__result.y > hardMax) __result.y = hardMax;
+            }
+            catch (Exception error)
+            {
+                Plugin.RequestRuntimeCleanupFromPatch("FarmhandBuilding.get_Range postfix failed", error);
+            }
         }
     }
 
@@ -751,38 +1677,40 @@ namespace FarmTogether2.FarmhandSpeedMod
     {
         internal static void Prefix(LocalFarmhandView __instance)
         {
-            Plugin.SkipFarmhandIdle(__instance);
+            try
+            {
+                if (!RuntimePatchGate.IsActive) return;
+                Plugin.SkipFarmhandIdle(__instance);
+            }
+            catch (Exception error)
+            {
+                Plugin.RequestRuntimeCleanupFromPatch("LocalFarmhandView.UpdateIdle prefix failed", error);
+            }
         }
     }
 
-    // === Diagnostics only: count REAL per-tile farmhand work commits =====================
-    // Targets FarmData.TryPerformFarmhandWork (the authoritative commit applied when a farmhand
-    // reaches a tile), NOT FarmhandBuilding.Work (the building-interaction path, which does NOT
-    // fire per auto-worked tile — confirmed by [commit]=0 while [work]=7 in an earlier session).
-    // A rising [commit] count while you stand idle = real throughput up, not just faster animation.
+    // === Diagnostics only: count successful TryPerformFarmhandWork return values =============
+    // This counter records calls returning true while DebugLog is enabled. It is useful for
+    // comparing activity, but does not by itself prove which caller produced the work or the
+    // resulting long-term throughput.
     internal static class WorkCommitDiag_Patch
     {
         private static long _commits;
 
         internal static void Postfix(bool __result)
         {
-            if (!Plugin.DebugLog.Value || !__result) return;
-            _commits++;
-            Plugin.DebugThrottled("commit", $"[commit] Farmhand committed real tile work (total {_commits}).");
-        }
-    }
-
-    // === Diagnostics only: effective farmhand walk speed reaching the movement step ========
-    // LocalFarmhandView.UpdateGoingToTile(float speed) is the actual per-frame walk step. Logging
-    // the incoming speed (positional __0) confirms whether the get_Speed x mult boost reaches
-    // movement: boosted ~3-8 vs vanilla NpcSpeed 0.75-1.95. Read-only; never modifies movement.
-    internal static class WalkDiag_Patch
-    {
-        internal static void Prefix(float __0)
-        {
-            if (!Plugin.DebugLog.Value) return;
-            Plugin.DebugThrottled("walk", $"[walk] farmhand walking, speed={__0:F2} " +
-                                          $"(vanilla 0.75-1.95; boosted should be >2 at x{Plugin.CurrentMultiplier():F0}).");
+            try
+            {
+                if (!RuntimePatchGate.IsActive) return;
+                if (!Plugin.DebugLog.Value || !__result) return;
+                long commits = Interlocked.Increment(ref _commits);
+                Plugin.DebugThrottled("commit", () =>
+                    $"[commit] Farmhand committed real tile work (total {commits}).");
+            }
+            catch (Exception error)
+            {
+                Plugin.RequestRuntimeCleanupFromPatch("FarmData.TryPerformFarmhandWork postfix failed", error);
+            }
         }
     }
 
@@ -792,21 +1720,58 @@ namespace FarmTogether2.FarmhandSpeedMod
 
         private float _popupUntil;
         private string _popupText = "";
+        private bool _callbackDisabled;
         // Set once if IMGUI throws (e.g. "Method unstripping failed" after a game update) so we stop
         // re-throwing every frame the popup is visible. Mirrors AutoSellMod's OnGUI fail-safe.
         private static bool _guiUnsupported;
 
+        private void Awake()
+        {
+            try
+            {
+                Plugin.RegisterHotkeyBehaviour(this);
+            }
+            catch (Exception error)
+            {
+                try { enabled = false; }
+                catch { }
+                try { UnityEngine.Object.Destroy(this); }
+                catch { }
+                LogCallbackFailure(
+                    $"[farmhand] Hotkey Awake callback failed: " +
+                    $"{error.GetType().Name}: {error.Message}");
+            }
+        }
+
         private void Update()
         {
-            if (Input.GetKeyDown(Plugin.ToggleKey.Value))
+            try
             {
-                bool now = !Plugin.Enabled.Value;
-                Plugin.Enabled.Value = now;
-                Plugin.ApplyWorkThrottleBypass();
-                Popup(now ? $"Farmhand Boost: ON  (x{Plugin.SpeedMultiplier.Value})" : "Farmhand Boost: OFF");
+                if (!RuntimePatchGate.IsActive)
+                {
+                    Plugin.TryDrainPendingRuntimeCleanup();
+                    return;
+                }
+                if (_callbackDisabled) return;
+
+                if (Input.GetKeyDown(Plugin.ToggleKey.Value))
+                {
+                    bool now = !Plugin.Enabled.Value;
+                    Plugin.Enabled.Value = now;
+                    Popup(now ? $"Farmhand Boost: ON  (x{Plugin.SpeedMultiplier.Value})" : "Farmhand Boost: OFF");
+                }
+                if (Input.GetKeyDown(Plugin.SpeedUpKey.Value)) AdjustMultiplier(+Plugin.MultiplierStep.Value);
+                if (Input.GetKeyDown(Plugin.SpeedDownKey.Value)) AdjustMultiplier(-Plugin.MultiplierStep.Value);
             }
-            if (Input.GetKeyDown(Plugin.SpeedUpKey.Value)) AdjustMultiplier(+Plugin.MultiplierStep.Value);
-            if (Input.GetKeyDown(Plugin.SpeedDownKey.Value)) AdjustMultiplier(-Plugin.MultiplierStep.Value);
+            catch (Exception error)
+            {
+                _callbackDisabled = true;
+                // Keep this component enabled as the deferred runtime-cleanup pump. Only
+                // hotkey and popup handling stay disabled after an input callback fails.
+                LogCallbackFailure(
+                    $"[farmhand] Hotkey Update callback failed: " +
+                    $"{error.GetType().Name}: {error.Message}");
+            }
         }
 
         private void AdjustMultiplier(float delta)
@@ -828,11 +1793,14 @@ namespace FarmTogether2.FarmhandSpeedMod
 
         private void OnGUI()
         {
-            if (!Plugin.ShowTogglePopup.Value) return;
-            if (Time.realtimeSinceStartup > _popupUntil) return;
-            if (_guiUnsupported) return;
             try
             {
+                if (_callbackDisabled) return;
+                if (!RuntimePatchGate.IsActive) return;
+                if (!Plugin.ShowTogglePopup.Value) return;
+                if (Time.realtimeSinceStartup > _popupUntil) return;
+                if (_guiUnsupported) return;
+
                 var style = new GUIStyle(GUI.skin.label) { fontSize = 22, fontStyle = FontStyle.Bold };
                 style.normal.textColor = Color.black;
                 GUI.Label(new Rect(22, 52, 760, 40), _popupText, style);
@@ -844,8 +1812,21 @@ namespace FarmTogether2.FarmhandSpeedMod
                 // IMGUI not unstrippable on this build — disable the popup for the session instead of
                 // throwing every frame. Hotkeys still work. Set ShowTogglePopup=false to silence for good.
                 _guiUnsupported = true;
-                Plugin.Log.LogWarning($"[farmhand] Toggle popup disabled this session: IMGUI unavailable " +
-                                      $"({e.GetType().Name}: {e.Message}).");
+                LogCallbackFailure(
+                    $"[farmhand] Toggle popup disabled this session: IMGUI unavailable " +
+                    $"({e.GetType().Name}: {e.Message}).");
+            }
+        }
+
+        private static void LogCallbackFailure(string message)
+        {
+            try
+            {
+                Plugin.Log.LogWarning(message);
+            }
+            catch
+            {
+                // Unity and IL2CPP callback boundaries must never propagate diagnostic failures.
             }
         }
     }
