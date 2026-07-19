@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.2
+
+- Support Steam build `24184988` with updated runtime fingerprints.
+- Change whole-binary fingerprint mismatch from a global stop to a warning; API-level features continue, while optional RVA writes retain their target-level safety checks.
+
 ## 1.0.1
 
 - Support Steam build `24069957` after verifying that the required interop API remains unchanged.

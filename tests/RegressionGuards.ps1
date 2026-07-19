@@ -60,16 +60,22 @@ if ($plugin -match '_hotkeyBehaviour\s*=\s*AddComponent<HotkeyBehaviour>\(\)') {
 
 $resolvedBlock = [regex]::Match(
     $plugin,
-    'requiredPatches = new\[\]\s*\{(?<body>.*?)\n\s*\};',
+    'requiredPatches = new List<ResolvedHarmonyPatch>\s*\{(?<body>.*?)\n\s*\};',
     [System.Text.RegularExpressions.RegexOptions]::Singleline)
 if (-not $resolvedBlock.Success) {
-    throw 'Could not find the resolved Harmony patch block.'
+    throw 'Could not find the always-on resolved Harmony patch block.'
 }
 $resolvedCount = [regex]::Matches(
     $resolvedBlock.Groups['body'].Value,
     'ResolveRequired(?:Prefix|Postfix)\(').Count
-if ($resolvedCount -ne 11) {
-    throw "Expected 11 pre-resolved Harmony patches, found $resolvedCount."
+if ($resolvedCount -ne 10) {
+    throw "Expected 10 always-on pre-resolved Harmony patches, found $resolvedCount."
+}
+if ($resolvedBlock.Groups['body'].Value -match 'WorkDurationGlobal_Patch') {
+    throw 'FarmhandSpeed must not register the global WorkDuration hook in the always-on patch set.'
+}
+if ($plugin -notmatch '(?s)if \(BoostWorkDurationGlobal\.Value\)\s*\{\s*requiredPatches\.Add\(ResolveRequiredPostfix\(typeof\(GameGlobals\.Game\), "WorkDuration", typeof\(WorkDurationGlobal_Patch\)') {
+    throw 'FarmhandSpeed must only register the global WorkDuration hook when its startup opt-in is enabled.'
 }
 
 if ($plugin -match 'WorkThrottle_Patch' -or
@@ -260,10 +266,20 @@ if ($plugin -match 'ReconcileNativeIdlePatch\(false, "plugin unload"\)' -or
     throw 'Unload must be owner-gated and independent of unbound config entries.'
 }
 
-if ($compatibility -notmatch 'SupportedSteamBuild = "24069957"' -or
-    $compatibility -notmatch '72b6e96a73b931dafaf96f2fbbb29ac5f1c4723916d5baf6d2e01ace1c703309' -or
-    $compatibility -notmatch 'b80a90c0681d404cec6f015eae9914c671297912ebf0aad7d8e27c68b7801d2d') {
-    throw 'Missing verified Steam build 24069957 binary fingerprints.'
+if ($compatibility -notmatch 'SupportedSteamBuild = "24184988"' -or
+    $compatibility -notmatch 'f5a611e417f46c60371d27f999e77bcedee4fc00d6062836c9d6682d52535f29' -or
+    $compatibility -notmatch 'ca87d94ee64b8a8a0ceca8f9c99b9e2226afc97bbc760a14461b673067df3320') {
+    throw 'Missing verified Steam build 24184988 binary fingerprints.'
+}
+
+$fingerprintBranch = [regex]::Match(
+    $plugin,
+    'if \(!compatibility\.IsCompatible\)\s*\{(?<body>[\s\S]*?)\n\s*\}\s*else',
+    [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+if (-not $fingerprintBranch.Success -or
+    $fingerprintBranch.Groups['body'].Value -notmatch 'Log\.LogWarning' -or
+    $fingerprintBranch.Groups['body'].Value -match '\breturn;|CleanupAfterLoadFailure') {
+    throw 'Runtime fingerprint mismatch must warn without disabling FarmhandSpeed.'
 }
 
 Write-Output '[farmhandspeed-regression-guards] OK'

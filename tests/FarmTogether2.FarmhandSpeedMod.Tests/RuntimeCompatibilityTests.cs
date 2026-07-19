@@ -10,14 +10,14 @@ public sealed class RuntimeCompatibilityTests
         "b2abb55931959cf78bcda22a606359b3344cd952aba05de69df1fd7cbada6e6b";
 
     [Fact]
-    public void Verified24069957FingerprintsAreAccepted()
+    public void Verified24184988FingerprintsAreAccepted()
     {
         RuntimeCompatibilityResult result = RuntimeCompatibility.VerifyFingerprints(
             RuntimeCompatibility.ExpectedGameAssemblySha256,
             RuntimeCompatibility.ExpectedGlobalMetadataSha256);
 
         Assert.True(result.IsCompatible, result.Message);
-        Assert.Equal("24069957", RuntimeCompatibility.SupportedSteamBuild);
+        Assert.Equal("24184988", RuntimeCompatibility.SupportedSteamBuild);
     }
 
     [Fact]
@@ -29,7 +29,7 @@ public sealed class RuntimeCompatibilityTests
 
         Assert.False(result.IsCompatible);
         Assert.Contains("GameAssembly.dll", result.Message, StringComparison.Ordinal);
-        Assert.Contains("24069957", result.Message, StringComparison.Ordinal);
+        Assert.Contains("24184988", result.Message, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -150,18 +150,28 @@ namespace FarmTogether2.FarmhandSpeedMod
 
             try
             {
-                RuntimeCompatibilityResult compatibility = RuntimeCompatibility.VerifyCurrentGame(
-                    Paths.GameRootPath,
-                    Paths.GameDataPath);
-                if (!compatibility.IsCompatible)
+                try
                 {
-                    Log.LogError(
-                        $"[farmhand] Plugin disabled before patching: runtime compatibility check failed: " +
-                        $"{compatibility.Message}. Expected Steam build {RuntimeCompatibility.SupportedSteamBuild}.");
-                    CleanupAfterLoadFailure("runtime compatibility verification failed");
-                    return;
+                    RuntimeCompatibilityResult compatibility = RuntimeCompatibility.VerifyCurrentGame(
+                        Paths.GameRootPath,
+                        Paths.GameDataPath);
+                    if (!compatibility.IsCompatible)
+                    {
+                        Log.LogWarning(
+                            $"[farmhand] Runtime fingerprint diagnostic: {compatibility.Message}. " +
+                            $"Expected Steam build {RuntimeCompatibility.SupportedSteamBuild}; continuing with API-level activation.");
+                    }
+                    else
+                    {
+                        Log.LogInfo($"[farmhand] Runtime compatibility check passed: {compatibility.Message}.");
+                    }
                 }
-                Log.LogInfo($"[farmhand] Runtime compatibility check passed: {compatibility.Message}.");
+                catch (Exception failure)
+                {
+                    Log.LogWarning(
+                        $"[farmhand] Runtime fingerprint diagnostic was unavailable: " +
+                        $"{failure.GetType().Name}: {failure.Message}. Continuing with API-level activation.");
+                }
 
                 Enabled = Config.Bind("General", "Enabled", true,
                     "Master switch for the farmhand speed boost. Toggled in-game with ToggleKey.");
@@ -196,7 +206,8 @@ namespace FarmTogether2.FarmhandSpeedMod
                     "(scales workDuration + workAnimationDuration together) so the view keeps up with BoostWorkRate.");
                 BoostWorkDurationGlobal = Config.Bind("Factors", "BoostWorkDurationGlobal", false,
                     "FALLBACK: hook GameGlobals.Game.WorkDuration directly. Applies to every call where " +
-                    "usingVehicle=false, so it is not limited to farmhands or the local player.");
+                    "usingVehicle=false, so it is not limited to farmhands or the local player. The low-level " +
+                    "hook is only registered at startup, so changing this setting requires a game restart.");
                 BoostMovement = Config.Bind("Factors", "BoostMovement", true,
                     "Scale the speed argument passed to LocalFarmhandView.UpdateGoingToTile.");
                 BoostEnergy = Config.Bind("Factors", "BoostEnergy", false,
@@ -525,15 +536,14 @@ namespace FarmTogether2.FarmhandSpeedMod
         {
             RuntimePatchGate.SetActive(false);
 
-            ResolvedHarmonyPatch[] requiredPatches;
+            List<ResolvedHarmonyPatch> requiredPatches;
             try
             {
-                requiredPatches = new[]
+                requiredPatches = new List<ResolvedHarmonyPatch>
                 {
                     ResolveRequiredPrefix(typeof(FarmhandBuilding), "Tick", typeof(FarmhandTick_Patch), nameof(FarmhandTick_Patch.Prefix)),
                     ResolveRequiredPrefix(typeof(FarmhandBuilding), "Removed", typeof(FarmhandRemoved_Patch), nameof(FarmhandRemoved_Patch.Prefix)),
                     ResolveRequiredPostfix(typeof(FarmhandView), "StartWorking", typeof(StartWorking_Patch), nameof(StartWorking_Patch.Postfix)),
-                    ResolveRequiredPostfix(typeof(GameGlobals.Game), "WorkDuration", typeof(WorkDurationGlobal_Patch), nameof(WorkDurationGlobal_Patch.Postfix)),
                     ResolveRequiredPrefix(typeof(LocalFarmhandView), "UpdateGoingToTile", typeof(FarmhandWalk_Patch), nameof(FarmhandWalk_Patch.Prefix)),
                     ResolveRequiredPostfix(typeof(FarmhandBuilding), "get_MaxEnergy", typeof(MaxEnergy_Patch), nameof(MaxEnergy_Patch.Postfix)),
                     ResolveRequiredPrefix(typeof(FarmhandBuilding), "IncreaseEnergy", typeof(IncreaseEnergy_Patch), nameof(IncreaseEnergy_Patch.Prefix)),
@@ -547,6 +557,11 @@ namespace FarmTogether2.FarmhandSpeedMod
                     ResolveRequiredPostfix(typeof(FarmData), "TryPerformFarmhandWork", typeof(WorkCommitDiag_Patch), nameof(WorkCommitDiag_Patch.Postfix)),
                     ResolveRequiredPostfix(typeof(FarmData), "ClearCurrentFarm", typeof(ClearCurrentFarm_Patch), nameof(ClearCurrentFarm_Patch.Postfix)),
                 };
+
+                if (BoostWorkDurationGlobal.Value)
+                {
+                    requiredPatches.Add(ResolveRequiredPostfix(typeof(GameGlobals.Game), "WorkDuration", typeof(WorkDurationGlobal_Patch), nameof(WorkDurationGlobal_Patch.Postfix)));
+                }
             }
             catch (Exception error)
             {
@@ -555,7 +570,7 @@ namespace FarmTogether2.FarmhandSpeedMod
                     $"Could not resolve all required target and patch methods before patching: {error}");
             }
 
-            _resolvedPatches = requiredPatches;
+            _resolvedPatches = requiredPatches.ToArray();
 
             ManagedPatchResult result = _patchLifecycle.Activate(
                 requiredPatches,
@@ -566,7 +581,7 @@ namespace FarmTogether2.FarmhandSpeedMod
                 SetWorkThrottleOwnerOrThrow,
                 wantsOwner: false);
             if (result.Success)
-                Log.LogInfo($"Harmony patch transaction applied all {requiredPatches.Length} required patches.");
+                Log.LogInfo($"Harmony patch transaction applied all {requiredPatches.Count} required patches.");
             return result;
         }
 

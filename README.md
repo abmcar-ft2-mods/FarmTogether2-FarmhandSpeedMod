@@ -1,10 +1,10 @@
 # FarmTogether2.FarmhandSpeedMod
 
-FarmTogether2.FarmhandSpeedMod 是《Farm Together 2》的 BepInEx IL2CPP 插件，用于调整农场工人的工作、移动、能量、范围和空闲间隔。当前版本为 1.0.1，支持的 Steam build 为 `24069957`。
+FarmTogether2.FarmhandSpeedMod 是《Farm Together 2》的 BepInEx IL2CPP 插件，用于调整农场工人的工作、移动、能量、范围和空闲间隔。当前版本为 1.0.2，支持的 Steam build 为 `24184988`。
 
 ## 环境要求
 
-- 《Farm Together 2》Steam build `24069957`
+- 《Farm Together 2》Steam build `24184988`
 - [BepInEx Unity IL2CPP Windows x64 6.0.0-be.755+3fab71a](https://builds.bepinex.dev/projects/bepinex_be/755/BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.755%2B3fab71a.zip)
 
 BepInEx 的 IL2CPP 安装步骤见[官方文档](https://docs.bepinex.dev/master/articles/user_guide/installation/unity_il2cpp.html)。先将 BepInEx 解压到游戏根目录，再启动一次游戏，让 BepInEx 生成所需目录和配置。
@@ -64,7 +64,7 @@ BepInEx/config/com.abmcar.farmtogether2.farmhandspeedmod.cfg
 |---|---:|---|
 | `BoostWorkRate` | `true` | 放大每个 `FarmhandBuilding.Tick` 的 `ticksPassed`；工作和能量状态会更快推进，最终吞吐仍受可用工作和 throttle 策略影响 |
 | `BoostWorkDuration` | `true` | 缩短单格工作动画，使画面与实际工作进度同步 |
-| `BoostWorkDurationGlobal` | `false` | 后备路径；处理所有 `usingVehicle=false` 的共享 `WorkDuration` 调用，因此默认关闭 |
+| `BoostWorkDurationGlobal` | `false` | 后备路径；处理所有 `usingVehicle=false` 的共享 `WorkDuration` 调用，因此默认关闭。底层钩子只在启动时按此值注册，修改后须重启游戏 |
 | `BoostMovement` | `true` | 加快农场工人在地块之间移动 |
 | `BoostEnergy` | `false` | 提高能量上限和补充量；保守模式下不生效 |
 | `BoostRange` | `false` | 扩大单个农场工人的工作范围 |
@@ -102,7 +102,7 @@ BepInEx/config/com.abmcar.farmtogether2.farmhandspeedmod.cfg
 - 恢复本插件仍持有的原生字节和页面保护，同时保留其他程序后来写入的字节；
 - 释放工作频率限制的共享持有状态，并移除本插件的 Harmony patch。
 
-清理未完成时，插件保持停用并保留待清理状态，后续卸载可再次尝试。游戏 build 不受支持时不会创建组件或安装 patch，卸载仍可安全重复调用。
+清理未完成时，插件保持停用并保留待清理状态，后续卸载可再次尝试。游戏二进制指纹未知时会记录诊断警告并继续 API 级加载；卸载仍可安全重复调用。
 
 热键 `Update` 回调自身失败时，插件会停用本次会话的热键和弹窗处理，但保留该组件的延迟清理泵。之后任一 Harmony callback 失败并关闭运行时 gate 时，下一帧仍会执行完整失败清理。
 
@@ -118,7 +118,7 @@ Hosted 模式不会读取本机游戏文件，也不会部署插件。LocalInter
 
 ## 兼容性
 
-兼容目标为 Steam build `24069957`。插件会在任何 Harmony 或 RVA 修改前核对 `GameAssembly.dll` 和 `global-metadata.dat` 的 SHA-256；指纹不一致时保持停用。
+兼容目标为 Steam build `24184988`。插件会核对 `GameAssembly.dll` 和 `global-metadata.dat` 的 SHA-256；指纹不一致时记录警告，但不会停用基于游戏 API 的功能。可选 RVA 配置仍默认为空，只有用户明确提供地址时才会执行，并继续保留地址范围、原值和内存保护检查。
 
 FarmTogether2.FarmhandSpeedMod 与 Milkstone Studios、《Farm Together 2》或 BepInEx 项目没有关联，也未获得这些项目的认可。
 
