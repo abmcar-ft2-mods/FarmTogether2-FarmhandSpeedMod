@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "repository": "abmcar/FarmTogether2-ModKit",
+  "repository": "abmcar-ft2-mods/FarmTogether2-ModKit",
   "workflowCommit": "ca6d321a14461f784a51e36fde6cc6318d2404fe",
   "packageId": "FarmTogether2.GameApi.Ref",
   "packageVersion": "1.0.2",
