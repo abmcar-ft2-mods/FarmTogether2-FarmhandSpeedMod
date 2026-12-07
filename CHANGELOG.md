@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.3
+
+- Support Steam build `26706497` with updated runtime fingerprints.
+- Rechecked every game method this plugin calls. `FarmhandView.lastStateChangeTime` is now a `double`; idle-cut still subtracts seconds and writes that type. The other called methods match build `24184988`.
+
 ## 1.0.2
 
 - Support Steam build `24184988` with updated runtime fingerprints.
