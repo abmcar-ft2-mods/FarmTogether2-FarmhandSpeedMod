@@ -1,10 +1,10 @@
 # FarmTogether2.FarmhandSpeedMod
 
-FarmTogether2.FarmhandSpeedMod 是《Farm Together 2》的 BepInEx IL2CPP 插件，用于调整农场工人的工作、移动、能量、范围和空闲间隔。当前版本为 1.0.2，支持的 Steam build 为 `24184988`。
+FarmTogether2.FarmhandSpeedMod 是《Farm Together 2》的 BepInEx IL2CPP 插件，用于调整农场工人的工作、移动、能量、范围和空闲间隔。当前版本为 1.0.3，支持的 Steam build 为 `26706497`。
 
 ## 环境要求
 
-- 《Farm Together 2》Steam build `24184988`
+- 《Farm Together 2》Steam build `26706497`
 - [BepInEx Unity IL2CPP Windows x64 6.0.0-be.755+3fab71a](https://builds.bepinex.dev/projects/bepinex_be/755/BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.755%2B3fab71a.zip)
 
 BepInEx 的 IL2CPP 安装步骤见[官方文档](https://docs.bepinex.dev/master/articles/user_guide/installation/unity_il2cpp.html)。先将 BepInEx 解压到游戏根目录，再启动一次游戏，让 BepInEx 生成所需目录和配置。
@@ -118,7 +118,7 @@ Hosted 模式不会读取本机游戏文件，也不会部署插件。LocalInter
 
 ## 兼容性
 
-兼容目标为 Steam build `24184988`。插件会核对 `GameAssembly.dll` 和 `global-metadata.dat` 的 SHA-256；指纹不一致时记录警告，但不会停用基于游戏 API 的功能。可选 RVA 配置仍默认为空，只有用户明确提供地址时才会执行，并继续保留地址范围、原值和内存保护检查。
+兼容目标为 Steam build `26706497`。插件会核对 `GameAssembly.dll` 和 `global-metadata.dat` 的 SHA-256；指纹不一致时记录警告，但不会停用基于游戏 API 的功能。可选 RVA 配置仍默认为空，只有用户明确提供地址时才会执行，并继续保留地址范围、原值和内存保护检查。
 
 FarmTogether2.FarmhandSpeedMod 与 Milkstone Studios、《Farm Together 2》或 BepInEx 项目没有关联，也未获得这些项目的认可。
 

@@ -7,21 +7,21 @@ namespace FarmTogether2.FarmhandSpeedMod;
 public sealed class RuntimeCompatibilityTests
 {
     private const string PreviousBuildGameAssemblySha256 =
-        "b2abb55931959cf78bcda22a606359b3344cd952aba05de69df1fd7cbada6e6b";
+        "f5a611e417f46c60371d27f999e77bcedee4fc00d6062836c9d6682d52535f29";
 
     [Fact]
-    public void Verified24184988FingerprintsAreAccepted()
+    public void Verified26706497FingerprintsAreAccepted()
     {
         RuntimeCompatibilityResult result = RuntimeCompatibility.VerifyFingerprints(
             RuntimeCompatibility.ExpectedGameAssemblySha256,
             RuntimeCompatibility.ExpectedGlobalMetadataSha256);
 
         Assert.True(result.IsCompatible, result.Message);
-        Assert.Equal("24184988", RuntimeCompatibility.SupportedSteamBuild);
+        Assert.Equal("26706497", RuntimeCompatibility.SupportedSteamBuild);
     }
 
     [Fact]
-    public void Previous23821227GameAssemblyFingerprintIsRejected()
+    public void Previous24184988GameAssemblyFingerprintIsRejected()
     {
         RuntimeCompatibilityResult result = RuntimeCompatibility.VerifyFingerprints(
             PreviousBuildGameAssemblySha256,
@@ -29,7 +29,7 @@ public sealed class RuntimeCompatibilityTests
 
         Assert.False(result.IsCompatible);
         Assert.Contains("GameAssembly.dll", result.Message, StringComparison.Ordinal);
-        Assert.Contains("24184988", result.Message, StringComparison.Ordinal);
+        Assert.Contains("26706497", result.Message, StringComparison.Ordinal);
     }
 
     [Fact]

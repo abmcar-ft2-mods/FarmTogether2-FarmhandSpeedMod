@@ -1411,8 +1411,17 @@ namespace FarmTogether2.FarmhandSpeedMod
 
             internal void Set(object instance, float value)
             {
-                if (_prop != null) _prop.SetValue(instance, value);
-                else _field?.SetValue(instance, value);
+                if (_prop != null) _prop.SetValue(instance, Box(value, _prop.PropertyType));
+                else if (_field != null) _field.SetValue(instance, Box(value, _field.FieldType));
+            }
+
+            // Build 26706497 stores FarmhandView.lastStateChangeTime as a double. The idle cut
+            // still computes in seconds, then writes the member's real type.
+            private static object Box(float value, Type type)
+            {
+                if (type == typeof(float)) return value;
+                if (type == typeof(double)) return (double)value;
+                throw new InvalidOperationException($"Float member type '{type.FullName}' is not a float or double.");
             }
         }
     }

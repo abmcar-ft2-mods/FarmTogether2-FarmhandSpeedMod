@@ -18,11 +18,11 @@ namespace FarmTogether2.FarmhandSpeedMod
 
     internal static class RuntimeCompatibility
     {
-        internal const string SupportedSteamBuild = "24184988";
+        internal const string SupportedSteamBuild = "26706497";
         internal const string ExpectedGameAssemblySha256 =
-            "f5a611e417f46c60371d27f999e77bcedee4fc00d6062836c9d6682d52535f29";
+            "59e12cfc960591d0636584f77d2d3befa14f26a394628a16f8b117f186fa2df5";
         internal const string ExpectedGlobalMetadataSha256 =
-            "ca87d94ee64b8a8a0ceca8f9c99b9e2226afc97bbc760a14461b673067df3320";
+            "74c9138f2a21928f0ebb20eb61fc3ea9bb7b7e5a70867af0e58cbd970294788c";
 
         internal static RuntimeCompatibilityResult VerifyCurrentGame(
             string gameRootPath,

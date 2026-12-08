@@ -3,7 +3,7 @@
   "id": "com.abmcar.farmtogether2.farmhandspeedmod",
   "displayName": "FarmTogether2.FarmhandSpeedMod",
   "assemblyName": "FarmTogether2.FarmhandSpeedMod",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "project": "src/FarmTogether2.FarmhandSpeedMod/FarmTogether2.FarmhandSpeedMod.csproj",
   "testProjects": [
     "tests/FarmTogether2.FarmhandSpeedMod.Tests/FarmTogether2.FarmhandSpeedMod.Tests.csproj"
@@ -12,5 +12,5 @@
     "tests/RegressionGuards.ps1"
   ],
   "installReadme": "packaging/README_安装说明.txt",
-  "supportedSteamBuild": "24184988"
+  "supportedSteamBuild": "26706497"
 }
