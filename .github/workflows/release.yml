@@ -18,7 +18,7 @@ jobs:
       actions: read
       attestations: read
       contents: write
-    uses: abmcar-ft2-mods/FarmTogether2-ModKit/.github/workflows/reusable-mod-publish.yml@ca6d321a14461f784a51e36fde6cc6318d2404fe
+    uses: abmcar-ft2-mods/FarmTogether2-ModKit/.github/workflows/reusable-mod-publish.yml@584d85151956ef573e1dab04e2ed3507f7d0490a
     with:
       tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
       modkit-commit: ca6d321a14461f784a51e36fde6cc6318d2404fe
