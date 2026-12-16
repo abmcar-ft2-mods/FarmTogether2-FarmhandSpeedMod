@@ -12,7 +12,7 @@ jobs:
   build:
     permissions:
       contents: read
-    uses: abmcar-ft2-mods/FarmTogether2-ModKit/.github/workflows/reusable-mod-build.yml@ca6d321a14461f784a51e36fde6cc6318d2404fe
+    uses: abmcar-ft2-mods/FarmTogether2-ModKit/.github/workflows/reusable-mod-build.yml@584d85151956ef573e1dab04e2ed3507f7d0490a
     with:
       modkit-commit: ca6d321a14461f784a51e36fde6cc6318d2404fe
       game-api-mode: Hosted
